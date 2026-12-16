@@ -1,0 +1,30 @@
+[package]
+name = "veilpdf"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+license = "MIT"
+description = "Fast, touch-friendly PDF reader for Pardus 23 / ETAP 23 smartboards"
+repository = "https://github.com/veilzon/veilpdf"
+authors = ["veilzon"]
+
+[lib]
+name = "veilpdf"
+path = "src/lib.rs"
+
+[[bin]]
+name = "veilpdf"
+path = "src/main.rs"
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.11", default-features = false, features = ["v4_8"] }
+libadwaita = { version = "0.9", default-features = false, features = ["v1_2", "gtk_v4_6"] }
+pdfium-render = { version = "=0.9.7", default-features = false, features = ["pdfium_8179", "thread_safe"] }
+async-channel = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

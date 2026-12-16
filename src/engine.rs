@@ -1,0 +1,751 @@
+//! PDFium worker thread and tiled page renderer.
+//!
+//! Every PDFium call happens on the single worker thread spawned by
+//! [`spawn_worker`]. The UI sends [`Command`]s and receives [`Event`]s carrying
+//! raw BGRA pixel buffers; it never touches PDFium directly.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::thread::JoinHandle;
+use std::time::Instant;
+
+use pdfium_render::prelude::*;
+
+use crate::model::{DocumentMeta, OutlineEntry, PageInfo};
+use crate::tiles::{page_px_size, tile_rect, TileRect};
+
+/// Width in device pixels of the cached low-resolution base preview.
+pub const BASE_WIDTH_PX: u32 = 900;
+/// Width in device pixels of sidebar thumbnails.
+pub const THUMB_WIDTH_PX: u32 = 160;
+
+/// Render flags from `fpdfview.h`: draw annotation appearances and cap PDFium's
+/// decoded-image cache so huge embedded images cannot exhaust memory.
+const FPDF_ANNOT_FLAG: i32 = 0x01;
+const FPDF_RENDER_LIMITEDIMAGECACHE_FLAG: i32 = 0x200;
+const RENDER_FLAGS: i32 = FPDF_ANNOT_FLAG | FPDF_RENDER_LIMITEDIMAGECACHE_FLAG;
+/// `FPDFBitmap_BGRA` from `fpdfview.h` (byte order B, G, R, A in memory).
+const FPDF_BITMAP_BGRA: i32 = 4;
+const FPDF_ERR_PASSWORD: u64 = 4;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RenderKey {
+    Base { page: usize },
+    Tile { page: usize, col: u32, row: u32, scale_q: u32 },
+    Thumb { page: usize },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum RenderJob {
+    Base {
+        page: usize,
+    },
+    Tile {
+        page: usize,
+        col: u32,
+        row: u32,
+        scale_q: u32,
+        /// Pixels per PDF point (logical zoom * DPR * 96/72).
+        scale: f32,
+        tile_px: u32,
+    },
+    Thumb {
+        page: usize,
+        width: u32,
+    },
+}
+
+impl RenderJob {
+    pub fn key(&self) -> RenderKey {
+        match self {
+            RenderJob::Base { page } => RenderKey::Base { page: *page },
+            RenderJob::Tile {
+                page,
+                col,
+                row,
+                scale_q,
+                ..
+            } => RenderKey::Tile {
+                page: *page,
+                col: *col,
+                row: *row,
+                scale_q: *scale_q,
+            },
+            RenderJob::Thumb { page, .. } => RenderKey::Thumb { page: *page },
+        }
+    }
+}
+
+/// A rendered BGRA image with opaque alpha (stride == width * 4).
+#[derive(Clone, Debug)]
+pub struct Rendered {
+    pub key: RenderKey,
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
+impl Rendered {
+    pub fn byte_len(&self) -> usize {
+        self.bgra.len()
+    }
+
+    /// BGR bytes at (x, y) — handy in tests where PDFium writes B,G,R,X.
+    pub fn pixel_bgr(&self, x: u32, y: u32) -> Option<(u8, u8, u8)> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let i = ((y * self.width + x) * 4) as usize;
+        Some((self.bgra[i], self.bgra[i + 1], self.bgra[i + 2]))
+    }
+}
+
+#[derive(Debug)]
+pub enum Command {
+    Open {
+        generation: u64,
+        path: PathBuf,
+    },
+    SetJobs {
+        generation: u64,
+        jobs: Vec<RenderJob>,
+    },
+    Shutdown,
+}
+
+#[derive(Debug)]
+pub enum Event {
+    Opened {
+        generation: u64,
+        meta: DocumentMeta,
+    },
+    Failed {
+        generation: u64,
+        message: String,
+    },
+    Rendered {
+        generation: u64,
+        image: Rendered,
+        elapsed_ms: f32,
+    },
+}
+
+/// Finds `libpdfium.so` in the standard locations for both the installed
+/// package and a development build.
+pub fn resolve_pdfium_path() -> Option<PathBuf> {
+    if let Some(env) = std::env::var_os("VEILPDF_PDFIUM_PATH") {
+        let p = PathBuf::from(env);
+        let p = if p.is_dir() {
+            p.join("libpdfium.so")
+        } else {
+            p
+        };
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("libpdfium.so"));
+            candidates.push(dir.join("../lib/veilpdf/libpdfium.so"));
+            candidates.push(dir.join("../../vendor/pdfium/libpdfium.so"));
+            candidates.push(dir.join("../../../vendor/pdfium/libpdfium.so"));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("vendor/pdfium/libpdfium.so"));
+    }
+    candidates.push(PathBuf::from("/usr/lib/veilpdf/libpdfium.so"));
+    candidates.push(PathBuf::from("/usr/lib/x86_64-linux-gnu/libpdfium.so"));
+    candidates.push(PathBuf::from("/usr/lib64/libpdfium.so"));
+    candidates.push(PathBuf::from("/usr/local/lib/libpdfium.so"));
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+static PDFIUM: OnceLock<Result<&'static Pdfium, String>> = OnceLock::new();
+
+fn pdfium_bindings(path: &Path) -> Result<&'static Pdfium, String> {
+    let result = PDFIUM.get_or_init(|| {
+        let bindings = Pdfium::bind_to_library(path)
+            .map_err(|e| format!("PDFium kütüphanesi yüklenemedi ({}): {e}", path.display()))?;
+        Ok(Box::leak(Box::new(Pdfium::new(bindings))) as &'static Pdfium)
+    });
+    match result {
+        Ok(p) => Ok(*p),
+        Err(e) => Err(e.clone()),
+    }
+}
+
+/// PDFium-backed renderer. Not `Sync`; use it from one thread at a time.
+pub struct Renderer {
+    pdfium: &'static Pdfium,
+    doc: Option<OpenDoc>,
+}
+
+struct OpenDoc {
+    raw: FPDF_DOCUMENT,
+    meta: DocumentMeta,
+}
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        self.close_doc();
+    }
+}
+
+impl Renderer {
+    pub fn new(pdfium_path: &Path) -> Result<Self, String> {
+        let pdfium = pdfium_bindings(pdfium_path)?;
+        Ok(Self { pdfium, doc: None })
+    }
+
+    fn bindings(&self) -> &'static dyn PdfiumLibraryBindings {
+        self.pdfium.bindings()
+    }
+
+    fn close_doc(&mut self) {
+        if let Some(doc) = self.doc.take() {
+            unsafe {
+                self.bindings().FPDF_CloseDocument(doc.raw);
+            }
+        }
+    }
+
+    /// Opens a PDF, replacing any previously open document.
+    pub fn open(&mut self, path: &Path) -> Result<DocumentMeta, String> {
+        self.close_doc();
+
+        let path_str = path
+            .to_str()
+            .ok_or_else(|| "Dosya yolu geçersiz karakterler içeriyor.".to_string())?;
+        if !path.is_file() {
+            return Err("Dosya bulunamadı.".to_string());
+        }
+
+        let b = self.bindings();
+        let raw = unsafe { b.FPDF_LoadDocument(path_str, None) };
+        if raw.is_null() {
+            let code = unsafe { b.FPDF_GetLastError() } as u64;
+            return Err(match code {
+                FPDF_ERR_PASSWORD => "Bu PDF parola korumalı; parola girişi henüz desteklenmiyor.".to_string(),
+                2 => "Dosya açılamadı (bulunamadı veya izin yok).".to_string(),
+                3 => "Dosya geçerli bir PDF değil veya bozuk.".to_string(),
+                5 => "PDF güvenlik ilkesi nedeniyle açılamıyor.".to_string(),
+                _ => format!("PDF açılamadı (PDFium hata kodu {code})."),
+            });
+        }
+
+        let page_count = unsafe { b.FPDF_GetPageCount(raw) };
+        if page_count <= 0 {
+            unsafe { b.FPDF_CloseDocument(raw) };
+            return Err("Belgede açılabilir sayfa bulunamadı.".to_string());
+        }
+
+        let mut pages = Vec::with_capacity(page_count as usize);
+        for index in 0..page_count {
+            let page = unsafe { b.FPDF_LoadPage(raw, index) };
+            let info = if page.is_null() {
+                PageInfo {
+                    width_pt: 595.0,
+                    height_pt: 842.0,
+                }
+            } else {
+                let w = unsafe { b.FPDF_GetPageWidthF(page) };
+                let h = unsafe { b.FPDF_GetPageHeightF(page) };
+                unsafe { b.FPDF_ClosePage(page) };
+                PageInfo {
+                    width_pt: w,
+                    height_pt: h,
+                }
+                .sanitized()
+            };
+            pages.push(info);
+        }
+
+        let title = get_meta_text(b, raw, "Title").filter(|t| !t.is_empty());
+        let outline = collect_outline(b, raw, pages.len());
+
+        let meta = DocumentMeta {
+            pages,
+            outline,
+            title,
+        };
+        self.doc = Some(OpenDoc {
+            raw,
+            meta: meta.clone(),
+        });
+        Ok(meta)
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.doc.as_ref().map(|d| d.meta.pages.len()).unwrap_or(0)
+    }
+
+    /// Renders the requested preview, thumbnail or tile.
+    pub fn render(&self, job: &RenderJob) -> Result<Rendered, String> {
+        let doc = self.doc.as_ref().ok_or_else(|| "Açık belge yok.".to_string())?;
+        let key = job.key();
+
+        match job {
+            RenderJob::Base { page } => {
+                let info = doc
+                    .meta
+                    .pages
+                    .get(*page)
+                    .ok_or_else(|| format!("Sayfa aralık dışı: {page}"))?;
+                let scale = BASE_WIDTH_PX as f32 / info.width_pt;
+                let px = page_px_size(info, scale);
+                self.render_region(doc.raw, *page, (px.0, px.1), (0, 0), (px.0, px.1), key)
+            }
+            RenderJob::Thumb { page, width } => {
+                let info = doc
+                    .meta
+                    .pages
+                    .get(*page)
+                    .ok_or_else(|| format!("Sayfa aralık dışı: {page}"))?;
+                let scale = (*width).max(8) as f32 / info.width_pt;
+                let px = page_px_size(info, scale);
+                self.render_region(doc.raw, *page, (px.0, px.1), (0, 0), (px.0, px.1), key)
+            }
+            RenderJob::Tile {
+                page,
+                col,
+                row,
+                scale,
+                tile_px,
+                ..
+            } => {
+                let info = doc
+                    .meta
+                    .pages
+                    .get(*page)
+                    .ok_or_else(|| format!("Sayfa aralık dışı: {page}"))?;
+                let px = page_px_size(info, *scale);
+                let rect = tile_rect(px, *tile_px, *col, *row)
+                    .ok_or_else(|| format!("Döşeme aralık dışı: {col},{row}"))?;
+                self.render_region(doc.raw, *page, px, (rect.x, rect.y), (rect.width, rect.height), key)
+            }
+        }
+    }
+
+    /// Renders a whole page at `scale` pixels per point. Used by tests and the
+    /// self-test as a reference; the viewer itself never calls this at high zoom.
+    pub fn render_full_page(&self, page: usize, scale: f32) -> Result<Rendered, String> {
+        let doc = self.doc.as_ref().ok_or_else(|| "Açık belge yok.".to_string())?;
+        let info = doc
+            .meta
+            .pages
+            .get(page)
+            .ok_or_else(|| format!("Sayfa aralık dışı: {page}"))?;
+        let px = page_px_size(info, scale);
+        let key = RenderKey::Tile {
+            page,
+            col: 0,
+            row: 0,
+            scale_q: (scale * 1000.0).round() as u32,
+        };
+        self.render_region(doc.raw, page, px, (0, 0), px, key)
+    }
+
+    fn page_px_scale(&self, page: usize, px: (u32, u32)) -> Result<(f32, f32), String> {
+        let doc = self.doc.as_ref().ok_or_else(|| "Açık belge yok.".to_string())?;
+        let info = doc
+            .meta
+            .pages
+            .get(page)
+            .ok_or_else(|| format!("Sayfa aralık dışı: {page}"))?;
+        Ok((px.0 as f32 / info.width_pt, px.1 as f32 / info.height_pt))
+    }
+
+    fn render_region(
+        &self,
+        raw_doc: FPDF_DOCUMENT,
+        page_index: usize,
+        page_px: (u32, u32),
+        origin_px: (u32, u32),
+        out_px: (u32, u32),
+        key: RenderKey,
+    ) -> Result<Rendered, String> {
+        let (w, h) = out_px;
+        if w == 0 || h == 0 {
+            return Err("Geçersiz render boyutu.".to_string());
+        }
+        let (sx, sy) = self.page_px_scale(page_index, page_px)?;
+        let b = self.bindings();
+
+        let page = unsafe { b.FPDF_LoadPage(raw_doc, page_index as i32) };
+        if page.is_null() {
+            return Err(format!("Sayfa yüklenemedi: {page_index}"));
+        }
+
+        let stride = (w as usize) * 4;
+        let mut bgra = vec![0u8; stride * h as usize];
+
+        let result = (|| -> Result<(), String> {
+            let bitmap = unsafe {
+                b.FPDFBitmap_CreateEx(
+                    w as i32,
+                    h as i32,
+                    FPDF_BITMAP_BGRA,
+                    bgra.as_mut_ptr() as *mut std::ffi::c_void,
+                    stride as i32,
+                )
+            };
+            if bitmap.is_null() {
+                return Err("PDFium bitmap oluşturulamadı.".to_string());
+            }
+
+            unsafe {
+                let _ = b.FPDFBitmap_FillRect(bitmap, 0, 0, w as i32, h as i32, 0xFFFF_FFFF);
+                let matrix = FS_MATRIX {
+                    a: sx,
+                    b: 0.0,
+                    c: 0.0,
+                    d: sy,
+                    e: -(origin_px.0 as f32),
+                    f: -(origin_px.1 as f32),
+                };
+                let clip = FS_RECTF {
+                    left: 0.0,
+                    top: 0.0,
+                    right: w as f32,
+                    bottom: h as f32,
+                };
+                b.FPDF_RenderPageBitmapWithMatrix(
+                    bitmap,
+                    page,
+                    &matrix,
+                    &clip,
+                    RENDER_FLAGS,
+                );
+                b.FPDFBitmap_Destroy(bitmap);
+            }
+            Ok(())
+        })();
+
+        unsafe { b.FPDF_ClosePage(page) };
+        result?;
+
+        // PDFium fills BGRx bytes; make alpha explicitly opaque for GdkMemoryTexture.
+        for px in bgra.chunks_exact_mut(4) {
+            px[3] = 0xFF;
+        }
+
+        Ok(Rendered {
+            key,
+            width: w,
+            height: h,
+            bgra,
+        })
+    }
+}
+
+fn get_meta_text(b: &dyn PdfiumLibraryBindings, doc: FPDF_DOCUMENT, tag: &str) -> Option<String> {
+    unsafe {
+        let needed = b.FPDF_GetMetaText(doc, tag, std::ptr::null_mut(), 0) as usize;
+        if needed <= 2 {
+            return None;
+        }
+        let mut buf = vec![0u8; needed];
+        let written = b.FPDF_GetMetaText(doc, tag, buf.as_mut_ptr() as *mut std::ffi::c_void, needed as u64) as usize;
+        if written == 0 {
+            return None;
+        }
+        buf.truncate(written.min(buf.len()));
+        let text = decode_pdf_text(&buf);
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    }
+}
+
+fn collect_outline(b: &dyn PdfiumLibraryBindings, doc: FPDF_DOCUMENT, page_count: usize) -> Vec<OutlineEntry> {
+    let mut out = Vec::new();
+    const MAX_DEPTH: u32 = 12;
+    const MAX_ENTRIES: usize = 4000;
+
+    unsafe fn walk(
+        b: &dyn PdfiumLibraryBindings,
+        doc: FPDF_DOCUMENT,
+        first: FPDF_BOOKMARK,
+        depth: u32,
+        page_count: usize,
+        out: &mut Vec<OutlineEntry>,
+    ) {
+        let mut current = first;
+        let mut guard = 0usize;
+        while !current.is_null() && guard < 10_000 && out.len() < MAX_ENTRIES {
+            guard += 1;
+
+            let title = bookmark_title(b, current);
+            let dest = b.FPDFBookmark_GetDest(doc, current);
+            let page = if dest.is_null() {
+                None
+            } else {
+                let idx = b.FPDFDest_GetDestPageIndex(doc, dest);
+                if idx >= 0 && (idx as usize) < page_count {
+                    Some(idx as usize)
+                } else {
+                    None
+                }
+            };
+            out.push(OutlineEntry {
+                title: if title.is_empty() {
+                    "Adsız başlık".to_string()
+                } else {
+                    title
+                },
+                page,
+                depth,
+            });
+
+            if depth + 1 < MAX_DEPTH {
+                let child = b.FPDFBookmark_GetFirstChild(doc, current);
+                if !child.is_null() {
+                    walk(b, doc, child, depth + 1, page_count, out);
+                }
+            }
+            current = b.FPDFBookmark_GetNextSibling(doc, current);
+        }
+    }
+
+    unsafe fn bookmark_title(b: &dyn PdfiumLibraryBindings, bm: FPDF_BOOKMARK) -> String {
+        let needed = b.FPDFBookmark_GetTitle(bm, std::ptr::null_mut(), 0) as usize;
+        if needed == 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u8; needed];
+        let written = b.FPDFBookmark_GetTitle(bm, buf.as_mut_ptr() as *mut std::ffi::c_void, needed as u64) as usize;
+        if written == 0 {
+            return String::new();
+        }
+        buf.truncate(written.min(buf.len()));
+        decode_pdf_text(&buf)
+    }
+
+    unsafe {
+        let first = b.FPDFBookmark_GetFirstChild(doc, std::ptr::null_mut());
+        if !first.is_null() {
+            walk(b, doc, first, 0, page_count, &mut out);
+        }
+    }
+    out
+}
+
+/// Decodes the UTF-16 strings returned by PDFium's metadata and bookmark APIs.
+///
+/// PDFium returns UTF-16LE *without* a BOM and includes a trailing NUL code
+/// unit; UTF-16BE with BOM is handled as well for completeness.
+pub fn decode_pdf_text(bytes: &[u8]) -> String {
+    let (le, body) = if bytes.starts_with(&[0xFF, 0xFE]) {
+        (true, &bytes[2..])
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        (false, &bytes[2..])
+    } else {
+        (true, bytes)
+    };
+
+    let mut units: Vec<u16> = body
+        .chunks_exact(2)
+        .map(|c| {
+            if le {
+                u16::from_le_bytes([c[0], c[1]])
+            } else {
+                u16::from_be_bytes([c[0], c[1]])
+            }
+        })
+        .collect();
+    if let Some(nul) = units.iter().position(|&u| u == 0) {
+        units.truncate(nul);
+    }
+    String::from_utf16_lossy(&units).trim().to_string()
+}
+
+/// Starts the single PDFium worker thread.
+pub fn spawn_worker(
+    pdfium_path: PathBuf,
+    commands: async_channel::Receiver<Command>,
+    events: async_channel::Sender<Event>,
+) -> JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("veilpdf-render".to_string())
+        .spawn(move || worker_main(pdfium_path, commands, events))
+        .expect("render worker thread")
+}
+
+fn worker_main(
+    pdfium_path: PathBuf,
+    commands: async_channel::Receiver<Command>,
+    events: async_channel::Sender<Event>,
+) {
+    let mut renderer: Option<Renderer> = None;
+    let mut init_error: Option<String> = None;
+    match Renderer::new(&pdfium_path) {
+        Ok(r) => renderer = Some(r),
+        Err(e) => init_error = Some(e),
+    }
+
+    let mut generation: u64 = 0;
+    let mut current_doc = false;
+    let mut pending: VecDeque<RenderJob> = VecDeque::new();
+    let mut last_completed: Option<(u64, RenderKey)> = None;
+
+    loop {
+        // Always apply newly arrived commands before choosing the next job so
+        // stale pending tiles are dropped immediately when the view changes.
+        loop {
+            match commands.try_recv() {
+                Ok(cmd) => match handle_command(
+                    cmd,
+                    &mut renderer,
+                    &init_error,
+                    &events,
+                    &mut generation,
+                    &mut current_doc,
+                    &mut pending,
+                    &mut last_completed,
+                ) {
+                    ControlFlow::Continue => {}
+                    ControlFlow::Stop => return,
+                },
+                Err(async_channel::TryRecvError::Empty) => break,
+                Err(async_channel::TryRecvError::Closed) => return,
+            }
+        }
+
+        if let Some(job) = pending.pop_front() {
+            let Some(r) = renderer.as_ref() else { continue };
+            if !current_doc {
+                continue;
+            }
+            let key = job.key();
+            if last_completed.as_ref() == Some(&(generation, key.clone())) {
+                // The UI has not yet observed this exact result; don't render it twice.
+                continue;
+            }
+            let started = Instant::now();
+            match r.render(&job) {
+                Ok(image) => {
+                    last_completed = Some((generation, key));
+                    let _ = events.send_blocking(Event::Rendered {
+                        generation,
+                        image,
+                        elapsed_ms: started.elapsed().as_secs_f32() * 1000.0,
+                    });
+                }
+                Err(err) => {
+                    eprintln!("[veilpdf] render job failed: {err}");
+                }
+            }
+            continue;
+        }
+
+        // Nothing to render: sleep until the next command.
+        match commands.recv_blocking() {
+            Ok(cmd) => {
+                if let ControlFlow::Stop = handle_command(
+                    cmd,
+                    &mut renderer,
+                    &init_error,
+                    &events,
+                    &mut generation,
+                    &mut current_doc,
+                    &mut pending,
+                    &mut last_completed,
+                ) {
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+enum ControlFlow {
+    Continue,
+    Stop,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_command(
+    cmd: Command,
+    renderer: &mut Option<Renderer>,
+    init_error: &Option<String>,
+    events: &async_channel::Sender<Event>,
+    generation: &mut u64,
+    current_doc: &mut bool,
+    pending: &mut VecDeque<RenderJob>,
+    last_completed: &mut Option<(u64, RenderKey)>,
+) -> ControlFlow {
+    match cmd {
+        Command::Shutdown => ControlFlow::Stop,
+        Command::Open { generation: gen, path } => {
+            *generation = gen;
+            *current_doc = false;
+            pending.clear();
+            *last_completed = None;
+            if let Some(err) = init_error {
+                let _ = events.send_blocking(Event::Failed {
+                    generation: gen,
+                    message: err.clone(),
+                });
+                return ControlFlow::Continue;
+            }
+            let Some(r) = renderer.as_mut() else {
+                let _ = events.send_blocking(Event::Failed {
+                    generation: gen,
+                    message: "Render motoru başlatılamadı.".to_string(),
+                });
+                return ControlFlow::Continue;
+            };
+            match r.open(&path) {
+                Ok(meta) => {
+                    *current_doc = true;
+                    let _ = events.send_blocking(Event::Opened { generation: gen, meta });
+                }
+                Err(message) => {
+                    let _ = events.send_blocking(Event::Failed {
+                        generation: gen,
+                        message,
+                    });
+                }
+            }
+            ControlFlow::Continue
+        }
+        Command::SetJobs { generation: gen, jobs } => {
+            if gen == *generation && *current_doc {
+                pending.clear();
+                pending.extend(jobs);
+            }
+            ControlFlow::Continue
+        }
+    }
+}
+
+/// Convenience for tests: full-page render helper over a `Renderer`.
+pub fn render_tile_reference(
+    renderer: &Renderer,
+    page: usize,
+    scale: f32,
+    tile_px: u32,
+    col: u32,
+    row: u32,
+) -> Result<Rendered, String> {
+    let scale_q = (scale * 1000.0).round() as u32;
+    renderer.render(&RenderJob::Tile {
+        page,
+        col,
+        row,
+        scale_q,
+        scale,
+        tile_px,
+    })
+}
+
+#[allow(dead_code)]
+fn _assert_tile_rect_used(_: TileRect) {}

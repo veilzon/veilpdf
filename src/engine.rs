@@ -12,6 +12,9 @@ use std::time::Instant;
 
 use pdfium_render::prelude::*;
 
+use crate::links::{
+    sanitize_url, LinkRect, PageLink, PdfPoint, QrCode, QR_SCAN_HALF_PT, QR_SCAN_SCALE,
+};
 use crate::model::{DocumentMeta, OutlineEntry, PageInfo};
 use crate::tiles::{page_px_size, tile_rect, TileRect};
 
@@ -123,6 +126,14 @@ pub enum Command {
         generation: u64,
         jobs: Vec<RenderJob>,
     },
+    /// Decodes QR codes in a small crop around a tapped page point (top-left
+    /// PDF points). Answered with `Event::QrDecoded`.
+    DecodeQr {
+        generation: u64,
+        page: usize,
+        x_pt: f32,
+        y_pt: f32,
+    },
     Shutdown,
 }
 
@@ -140,6 +151,13 @@ pub enum Event {
         generation: u64,
         image: Rendered,
         elapsed_ms: f32,
+    },
+    QrDecoded {
+        generation: u64,
+        page: usize,
+        codes: Vec<QrCode>,
+        /// The decoded QR containing the originally tapped point, if any.
+        hit: Option<QrCode>,
     },
 }
 
@@ -259,24 +277,35 @@ impl Renderer {
         }
 
         let mut pages = Vec::with_capacity(page_count as usize);
+        let mut links_by_page = Vec::with_capacity(page_count as usize);
         for index in 0..page_count {
             let page = unsafe { b.FPDF_LoadPage(raw, index) };
-            let info = if page.is_null() {
-                PageInfo {
-                    width_pt: 595.0,
-                    height_pt: 842.0,
-                }
+            let (info, links) = if page.is_null() {
+                (
+                    PageInfo {
+                        width_pt: 595.0,
+                        height_pt: 842.0,
+                    },
+                    Vec::new(),
+                )
             } else {
                 let w = unsafe { b.FPDF_GetPageWidthF(page) };
                 let h = unsafe { b.FPDF_GetPageHeightF(page) };
-                unsafe { b.FPDF_ClosePage(page) };
-                PageInfo {
+                let info = PageInfo {
                     width_pt: w,
                     height_pt: h,
                 }
-                .sanitized()
+                .sanitized();
+                let links = if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+                    collect_page_links(b, raw, page, info.height_pt)
+                } else {
+                    Vec::new()
+                };
+                unsafe { b.FPDF_ClosePage(page) };
+                (info, links)
             };
             pages.push(info);
+            links_by_page.push(links);
         }
 
         let title = get_meta_text(b, raw, "Title").filter(|t| !t.is_empty());
@@ -286,6 +315,7 @@ impl Renderer {
             pages,
             outline,
             title,
+            links: links_by_page,
         };
         self.doc = Some(OpenDoc {
             raw,
@@ -390,6 +420,93 @@ impl Renderer {
         Ok((px.0 as f32 / info.width_pt, px.1 as f32 / info.height_pt))
     }
 
+    /// Renders a crop around a tapped page point and decodes all QR codes in
+    /// it. Returned quads are in top-left-origin PDF points.
+    pub fn decode_qr_at(
+        &self,
+        page_index: usize,
+        tap_x_pt: f32,
+        tap_y_pt: f32,
+    ) -> Result<Vec<QrCode>, String> {
+        let doc = self
+            .doc
+            .as_ref()
+            .ok_or_else(|| "Açık belge yok.".to_string())?;
+        let info = doc
+            .meta
+            .pages
+            .get(page_index)
+            .ok_or_else(|| format!("Sayfa aralık dışı: {page_index}"))?;
+        if !tap_x_pt.is_finite()
+            || !tap_y_pt.is_finite()
+            || tap_x_pt < 0.0
+            || tap_y_pt < 0.0
+            || tap_x_pt > info.width_pt
+            || tap_y_pt > info.height_pt
+        {
+            return Ok(Vec::new());
+        }
+
+        let x0 = (tap_x_pt - QR_SCAN_HALF_PT).clamp(0.0, info.width_pt);
+        let y0 = (tap_y_pt - QR_SCAN_HALF_PT).clamp(0.0, info.height_pt);
+        let x1 = (tap_x_pt + QR_SCAN_HALF_PT).clamp(0.0, info.width_pt);
+        let y1 = (tap_y_pt + QR_SCAN_HALF_PT).clamp(0.0, info.height_pt);
+        if x1 - x0 < 1.0 || y1 - y0 < 1.0 {
+            return Ok(Vec::new());
+        }
+
+        let full_px = page_px_size(info, QR_SCAN_SCALE);
+        let sx = full_px.0 as f32 / info.width_pt.max(0.01);
+        let sy = full_px.1 as f32 / info.height_pt.max(0.01);
+        let origin_x = ((x0 * sx).floor() as i64).clamp(0, full_px.0 as i64 - 1) as u32;
+        let origin_y = ((y0 * sy).floor() as i64).clamp(0, full_px.1 as i64 - 1) as u32;
+        let end_x = ((x1 * sx).ceil() as i64).clamp(origin_x as i64 + 1, full_px.0 as i64) as u32;
+        let end_y = ((y1 * sy).ceil() as i64).clamp(origin_y as i64 + 1, full_px.1 as i64) as u32;
+        let out_px = (end_x - origin_x, end_y - origin_y);
+
+        let (w, h, bgra) =
+            self.render_pixels(doc.raw, page_index, full_px, (origin_x, origin_y), out_px)?;
+
+        let pixel_count = (w as usize).saturating_mul(h as usize);
+        let mut luma = Vec::with_capacity(pixel_count);
+        for px in bgra.chunks_exact(4) {
+            let b = px[0] as u32;
+            let g = px[1] as u32;
+            let r = px[2] as u32;
+            luma.push(((r * 299 + g * 587 + b * 114) / 1000) as u8);
+        }
+        let w_usize = w as usize;
+        let mut prepared =
+            rqrr::PreparedImage::prepare_from_greyscale(w_usize, h as usize, |x, y| {
+                luma[y * w_usize + x]
+            });
+        let grids = prepared.detect_grids();
+        let mut codes: Vec<QrCode> = Vec::new();
+        for grid in grids {
+            let Ok((_meta, text)) = grid.decode() else {
+                continue;
+            };
+            let Some(url) = sanitize_url(&text) else {
+                continue;
+            };
+            let mut quad = [PdfPoint { x: 0.0, y: 0.0 }; 4];
+            for (slot, point) in quad.iter_mut().zip(grid.bounds.iter()) {
+                *slot = PdfPoint {
+                    x: (origin_x as f32 + point.x as f32) / sx,
+                    y: (origin_y as f32 + point.y as f32) / sy,
+                };
+            }
+            let code = QrCode { url, quad };
+            if !codes
+                .iter()
+                .any(|existing| existing.url == code.url && existing.center() == code.center())
+            {
+                codes.push(code);
+            }
+        }
+        Ok(codes)
+    }
+
     fn render_region(
         &self,
         raw_doc: FPDF_DOCUMENT,
@@ -399,6 +516,23 @@ impl Renderer {
         out_px: (u32, u32),
         key: RenderKey,
     ) -> Result<Rendered, String> {
+        let (w, h, bgra) = self.render_pixels(raw_doc, page_index, page_px, origin_px, out_px)?;
+        Ok(Rendered {
+            key,
+            width: w,
+            height: h,
+            bgra,
+        })
+    }
+
+    fn render_pixels(
+        &self,
+        raw_doc: FPDF_DOCUMENT,
+        page_index: usize,
+        page_px: (u32, u32),
+        origin_px: (u32, u32),
+        out_px: (u32, u32),
+    ) -> Result<(u32, u32, Vec<u8>), String> {
         let (w, h) = out_px;
         if w == 0 || h == 0 {
             return Err("Geçersiz render boyutu.".to_string());
@@ -453,17 +587,11 @@ impl Renderer {
         unsafe { b.FPDF_ClosePage(page) };
         result?;
 
-        // PDFium fills BGRx bytes; make alpha explicitly opaque for GdkMemoryTexture.
+        // PDFium fills BGRx bytes; make alpha explicitly opaque.
         for px in bgra.chunks_exact_mut(4) {
             px[3] = 0xFF;
         }
-
-        Ok(Rendered {
-            key,
-            width: w,
-            height: h,
-            bgra,
-        })
+        Ok((w, h, bgra))
     }
 }
 
@@ -570,6 +698,98 @@ fn collect_outline(
         }
     }
     out
+}
+
+fn collect_page_links(
+    b: &dyn PdfiumLibraryBindings,
+    doc: FPDF_DOCUMENT,
+    page: FPDF_PAGE,
+    page_height_pt: f32,
+) -> Vec<PageLink> {
+    const FPDF_ANNOT_LINK_SUBTYPE: i32 = 2;
+    const PDFACTION_URI_TYPE: std::os::raw::c_ulong = 3;
+    const MAX_LINKS_PER_PAGE: usize = 4096;
+
+    let mut links = Vec::new();
+    unsafe {
+        let count = b.FPDFPage_GetAnnotCount(page);
+        if count <= 0 {
+            return links;
+        }
+        let limit = (count as usize).min(MAX_LINKS_PER_PAGE);
+        for index in 0..limit {
+            let annot = b.FPDFPage_GetAnnot(page, index as i32);
+            if annot.is_null() {
+                continue;
+            }
+            let subtype = b.FPDFAnnot_GetSubtype(annot);
+            if subtype == FPDF_ANNOT_LINK_SUBTYPE {
+                let link = b.FPDFAnnot_GetLink(annot);
+                if !link.is_null() {
+                    let action = b.FPDFLink_GetAction(link);
+                    if !action.is_null() && b.FPDFAction_GetType(action) == PDFACTION_URI_TYPE {
+                        if let Some(url) = action_uri_path(b, doc, action) {
+                            let mut raw = FS_RECTF {
+                                left: 0.0,
+                                top: 0.0,
+                                right: 0.0,
+                                bottom: 0.0,
+                            };
+                            if b.FPDFAnnot_GetRect(annot, &mut raw) != 0 {
+                                let rect = LinkRect::from_pdf_user_rect(
+                                    page_height_pt,
+                                    raw.left,
+                                    raw.top,
+                                    raw.right,
+                                    raw.bottom,
+                                );
+                                if rect.x0.is_finite()
+                                    && rect.y0.is_finite()
+                                    && rect.x1.is_finite()
+                                    && rect.y1.is_finite()
+                                    && rect.width() > 0.1
+                                    && rect.height() > 0.1
+                                {
+                                    links.push(PageLink { url, rect });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            b.FPDFPage_CloseAnnot(annot);
+        }
+    }
+    links
+}
+
+fn action_uri_path(
+    b: &dyn PdfiumLibraryBindings,
+    doc: FPDF_DOCUMENT,
+    action: FPDF_ACTION,
+) -> Option<String> {
+    unsafe {
+        let needed = b.FPDFAction_GetURIPath(doc, action, std::ptr::null_mut(), 0) as usize;
+        if needed <= 1 {
+            return None;
+        }
+        let mut buf = vec![0u8; needed];
+        let written = b.FPDFAction_GetURIPath(
+            doc,
+            action,
+            buf.as_mut_ptr() as *mut std::ffi::c_void,
+            needed as std::os::raw::c_ulong,
+        ) as usize;
+        if written == 0 {
+            return None;
+        }
+        buf.truncate(written.min(buf.len()));
+        while buf.last() == Some(&0) {
+            buf.pop();
+        }
+        let text = String::from_utf8_lossy(&buf);
+        sanitize_url(&text)
+    }
 }
 
 /// Decodes the UTF-16 strings returned by PDFium's metadata and bookmark APIs.
@@ -765,6 +985,33 @@ fn handle_command(
             if gen == *generation && *current_doc {
                 pending.clear();
                 pending.extend(jobs);
+            }
+            ControlFlow::Continue
+        }
+        Command::DecodeQr {
+            generation: gen,
+            page,
+            x_pt,
+            y_pt,
+        } => {
+            if gen == *generation && *current_doc {
+                if let Some(r) = renderer.as_ref() {
+                    match r.decode_qr_at(page, x_pt, y_pt) {
+                        Ok(codes) => {
+                            let tap = PdfPoint { x: x_pt, y: y_pt };
+                            let hit = crate::links::hit_qr(&codes, tap).cloned();
+                            let _ = events.send_blocking(Event::QrDecoded {
+                                generation: gen,
+                                page,
+                                codes,
+                                hit,
+                            });
+                        }
+                        Err(err) => {
+                            eprintln!("[veilpdf] QR taraması başarısız: {err}");
+                        }
+                    }
+                }
             }
             ControlFlow::Continue
         }

@@ -5,6 +5,7 @@ use veilpdf::engine::{
     resolve_pdfium_path, spawn_worker, Command, Event, RenderJob, RenderKey, Renderer,
     BASE_WIDTH_PX, THUMB_WIDTH_PX,
 };
+use veilpdf::links::{hit_link, PdfPoint};
 use veilpdf::tiles::{page_px_size, tile_count, tile_rect, TILE_PX};
 
 fn fixture(name: &str) -> PathBuf {
@@ -52,6 +53,87 @@ fn opens_sample_with_metadata_and_outline() {
         .find(|e| e.title == "Ek: Manzara sayfa")
         .unwrap();
     assert_eq!(last.page, Some(3));
+}
+
+#[test]
+fn extracts_supported_uri_link_annotations_only() {
+    let mut r = new_renderer();
+    let meta = r
+        .open(&fixture("links_qr.pdf"))
+        .expect("links_qr.pdf açılmalı");
+    assert_eq!(meta.pages.len(), 1);
+    assert_eq!(meta.links.len(), 1, "one link vec per page");
+    let links = &meta.links[0];
+    let urls: Vec<&str> = links.iter().map(|l| l.url.as_str()).collect();
+    assert_eq!(
+        urls,
+        vec![
+            "https://example.com/veilpdf-link?x=1",
+            "mailto:ogrenci@example.com",
+        ],
+        "javascript: URIs and internal GoTo annotations must be skipped"
+    );
+    assert_eq!(links[0].rect.x0, 50.0);
+    assert_eq!(links[0].rect.y0, 100.0);
+    assert_eq!(links[0].rect.x1, 200.0);
+    assert_eq!(links[0].rect.y1, 150.0);
+    assert_eq!(
+        hit_link(links, PdfPoint { x: 125.0, y: 125.0 }).map(|l| l.url.as_str()),
+        Some("https://example.com/veilpdf-link?x=1")
+    );
+    assert_eq!(
+        hit_link(links, PdfPoint { x: 100.0, y: 220.0 }).map(|l| l.url.as_str()),
+        Some("mailto:ogrenci@example.com")
+    );
+    // The rejected javascript: annotation is not clickable.
+    assert!(hit_link(links, PdfPoint { x: 300.0, y: 125.0 }).is_none());
+}
+
+#[test]
+fn decodes_qr_codes_near_a_tapped_page_point() {
+    let mut r = new_renderer();
+    let meta = r.open(&fixture("links_qr.pdf")).unwrap();
+    assert!(meta.links[0]
+        .iter()
+        .all(|l| l.url.contains("example.com") || l.url.starts_with("mailto:")));
+    // The fixture QR has no link annotation and is centred at (372.5, 552.5).
+    let tap = PdfPoint { x: 372.5, y: 552.5 };
+    let codes = r.decode_qr_at(0, tap.x, tap.y).unwrap();
+    assert_eq!(codes.len(), 1, "expected one decoded QR: {codes:?}");
+    assert_eq!(codes[0].url, "https://example.com/veilpdf-qr?secret=42");
+    assert!(codes[0].contains(tap));
+    assert!(
+        codes[0].contains(PdfPoint { x: 305.0, y: 485.0 }),
+        "quad should cover the top-left finder pattern"
+    );
+    assert!(!codes[0].contains(PdfPoint { x: 250.0, y: 430.0 }));
+    let center = codes[0].center();
+    assert!(
+        (center.x - tap.x).abs() < 6.0 && (center.y - tap.y).abs() < 6.0,
+        "quad center {center:?} should map back near tap {tap:?}"
+    );
+
+    // Tapping near one corner still crops the whole QR (160 pt radius) and
+    // maps the decoded quad back to the same page coordinates.
+    let near_corner = PdfPoint { x: 304.0, y: 484.0 };
+    let edge_codes = r.decode_qr_at(0, near_corner.x, near_corner.y).unwrap();
+    assert_eq!(
+        edge_codes.len(),
+        1,
+        "edge crop missed the QR: {edge_codes:?}"
+    );
+    assert!(edge_codes[0].contains(near_corner));
+    assert_eq!(
+        edge_codes[0].url,
+        "https://example.com/veilpdf-qr?secret=42"
+    );
+
+    // A crop around an unrelated blank area contains no QR code.
+    let blank = r.decode_qr_at(0, 40.0, 80.0).unwrap();
+    assert!(blank.is_empty(), "unexpected QR in blank corner: {blank:?}");
+    // Out-of-page coordinates never panic and yield no QR.
+    assert!(r.decode_qr_at(0, -50.0, 900.0).unwrap().is_empty());
+    assert!(r.decode_qr_at(5, 100.0, 100.0).is_err());
 }
 
 #[test]
@@ -281,6 +363,84 @@ fn heavy_image_tiles_stay_bounded_in_size() {
 }
 
 #[test]
+fn worker_decodes_qr_commands_for_current_generation_only() {
+    let lib = resolve_pdfium_path().unwrap();
+    let (cmd_tx, cmd_rx) = async_channel::unbounded();
+    let (evt_tx, evt_rx) = async_channel::unbounded();
+    let handle = spawn_worker(lib, cmd_rx, evt_tx);
+
+    cmd_tx
+        .send_blocking(Command::Open {
+            generation: 21,
+            path: fixture("links_qr.pdf"),
+        })
+        .unwrap();
+    match evt_rx.recv_blocking().unwrap() {
+        Event::Opened { generation, meta } => {
+            assert_eq!(generation, 21);
+            assert_eq!(meta.links.len(), 1);
+        }
+        other => panic!("expected Opened, got {other:?}"),
+    }
+
+    cmd_tx
+        .send_blocking(Command::DecodeQr {
+            generation: 20,
+            page: 0,
+            x_pt: 372.5,
+            y_pt: 552.5,
+        })
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(evt_rx.try_recv().is_err(), "stale QR request answered");
+
+    cmd_tx
+        .send_blocking(Command::DecodeQr {
+            generation: 21,
+            page: 0,
+            x_pt: 372.5,
+            y_pt: 552.5,
+        })
+        .unwrap();
+    match evt_rx.recv_blocking().unwrap() {
+        Event::QrDecoded {
+            generation,
+            page,
+            codes,
+            hit,
+        } => {
+            assert_eq!(generation, 21);
+            assert_eq!(page, 0);
+            assert_eq!(codes.len(), 1);
+            assert_eq!(
+                hit.as_ref().map(|c| c.url.as_str()),
+                Some(codes[0].url.as_str())
+            );
+        }
+        other => panic!("expected QrDecoded, got {other:?}"),
+    }
+
+    cmd_tx
+        .send_blocking(Command::DecodeQr {
+            generation: 21,
+            page: 0,
+            x_pt: 40.0,
+            y_pt: 80.0,
+        })
+        .unwrap();
+    match evt_rx.recv_blocking().unwrap() {
+        Event::QrDecoded { codes, hit, .. } => {
+            assert!(codes.is_empty());
+            assert!(hit.is_none());
+        }
+        other => panic!("expected empty QrDecoded, got {other:?}"),
+    }
+
+    cmd_tx.send_blocking(Command::Shutdown).unwrap();
+    handle.join().unwrap();
+}
+
+#[test]
 fn worker_supersedes_pending_jobs_and_reports_failures() {
     let lib = resolve_pdfium_path().unwrap();
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
@@ -348,6 +508,7 @@ fn worker_supersedes_pending_jobs_and_reports_failures() {
                 rendered.push(image.key);
             }
             Ok(Event::Failed { message, .. }) => panic!("unexpected failure: {message}"),
+            Ok(Event::QrDecoded { .. }) => panic!("unexpected QR event"),
             Err(_) => break,
         }
     }

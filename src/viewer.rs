@@ -14,6 +14,9 @@ use libadwaita as adw;
 use crate::cache::ByteLru;
 use crate::canvas::DocumentCanvas;
 use crate::engine::{spawn_worker, Command, Event, RenderJob, RenderKey, Rendered, THUMB_WIDTH_PX};
+use crate::links::{
+    hit_link, hit_qr, locate_page_point, merge_qr_codes, open_external_url, QrCode,
+};
 use crate::model::{
     build_layout, capture_anchor, clamp_scroll, clamp_zoom, compute_fit_zoom, next_zoom_in,
     next_zoom_out, page_at_viewport_center, restore_scroll, scroll_for_page, zoom_percent,
@@ -230,6 +233,8 @@ pub struct ViewerCore {
     pub thumbs: HashMap<usize, gdk::Texture>,
     pub thumb_order: VecDeque<usize>,
     pub wanted_thumbs: Vec<usize>,
+    /// QR targets decoded so far, per page (top-left-origin PDF points).
+    pub qr_cache: HashMap<usize, Vec<QrCode>>,
     pub current_page: usize,
     pub fullscreen: bool,
     pub sidebar_open: bool,
@@ -256,6 +261,7 @@ impl ViewerCore {
             thumbs: HashMap::new(),
             thumb_order: VecDeque::new(),
             wanted_thumbs: Vec::new(),
+            qr_cache: HashMap::new(),
             current_page: 0,
             fullscreen: false,
             sidebar_open: true,
@@ -606,6 +612,8 @@ pub struct Viewer {
     hud_token: Cell<u64>,
     last_pointer: Cell<(f64, f64)>,
     redraw_page: Cell<Option<usize>>,
+    hover_clickable: Cell<bool>,
+    tap_moved: Cell<bool>,
 }
 
 impl Viewer {
@@ -628,6 +636,8 @@ impl Viewer {
             hud_token: Cell::new(0),
             last_pointer: Cell::new((100.0, 100.0)),
             redraw_page: Cell::new(None),
+            hover_clickable: Cell::new(false),
+            tap_moved: Cell::new(false),
         });
 
         viewer.ui.canvas.set_viewer(Rc::downgrade(&viewer));
@@ -689,8 +699,11 @@ impl Viewer {
             core.tile_cache = ByteLru::new(TILE_CACHE_BYTES);
             core.thumbs.clear();
             core.thumb_order.clear();
+            core.qr_cache.clear();
             core.generation
         };
+        self.tap_moved.set(false);
+        self.set_hover_clickable(false);
         self.last_ui_page.set(None);
         self.redraw_page.set(None);
         self.ui.sidebar.clear();
@@ -723,6 +736,7 @@ impl Viewer {
                     core.scroll_x = 0.0;
                     core.scroll_y = 0.0;
                     core.current_page = 0;
+                    core.qr_cache.clear();
                     core.doc = Some(ActiveDoc {
                         path: path.clone(),
                         meta: meta.clone(),
@@ -802,6 +816,26 @@ impl Viewer {
                         self.ui.canvas.queue_draw();
                     }
                 }
+            }
+            Event::QrDecoded {
+                generation,
+                page,
+                codes,
+                hit,
+            } => {
+                let hit_url = {
+                    let mut core = self.core.borrow_mut();
+                    if generation != core.generation || core.doc.is_none() {
+                        return;
+                    }
+                    let cache = core.qr_cache.entry(page).or_default();
+                    merge_qr_codes(cache, codes);
+                    hit.map(|code| code.url)
+                };
+                if let Some(url) = hit_url {
+                    self.activate_url(&url);
+                }
+                self.refresh_hover_cursor();
             }
         }
     }
@@ -927,6 +961,7 @@ impl Viewer {
         self.sync_indicators();
         self.plan_jobs();
         self.ui.canvas.queue_draw();
+        self.refresh_hover_cursor();
     }
 
     pub fn jump_to_page(self: &Rc<Self>, page: usize) {
@@ -1035,6 +1070,7 @@ impl Viewer {
         };
         if was {
             self.plan_jobs();
+            self.refresh_hover_cursor();
         }
     }
 
@@ -1048,6 +1084,7 @@ impl Viewer {
         };
         self.stop_animation();
         self.pinch.set(None);
+        self.set_hover_clickable(false);
         self.drag.set(Some(DragState {
             start_scroll_x: sx,
             start_scroll_y: sy,
@@ -1065,6 +1102,9 @@ impl Viewer {
         let Some(mut drag) = self.drag.get() else {
             return;
         };
+        if offset_x.abs() > 6.0 || offset_y.abs() > 6.0 {
+            self.tap_moved.set(true);
+        }
         let now = now_secs();
         let dt = (now - drag.last_t).max(0.001);
         let dox = offset_x - drag.last_ox;
@@ -1106,6 +1146,7 @@ impl Viewer {
                 vy,
                 last_t: now,
             };
+            self.set_hover_clickable(false);
             self.ui.canvas.ensure_tick();
         } else {
             self.finish_interaction();
@@ -1148,6 +1189,8 @@ impl Viewer {
             start_zoom,
             anchor: None,
         }));
+        self.tap_moved.set(true);
+        self.set_hover_clickable(false);
         self.begin_interaction();
         self.plan_jobs();
     }
@@ -1257,17 +1300,145 @@ impl Viewer {
         self.plan_jobs();
     }
 
+    fn interactive_url_at(&self, x: f32, y: f32) -> Option<String> {
+        let core = self.core.borrow();
+        let doc = core.doc.as_ref()?;
+        let (page, point) = locate_page_point(
+            &doc.layout,
+            &doc.meta.pages,
+            core.scroll_x,
+            core.scroll_y,
+            x,
+            y,
+        )?;
+        if let Some(link) = doc
+            .meta
+            .links
+            .get(page)
+            .and_then(|links| hit_link(links, point))
+        {
+            return Some(link.url.clone());
+        }
+        let codes = core.qr_cache.get(&page)?;
+        hit_qr(codes, point).map(|code| code.url.clone())
+    }
+
+    fn clickable_at(&self, x: f32, y: f32) -> bool {
+        let core = self.core.borrow();
+        let Some(doc) = core.doc.as_ref() else {
+            return false;
+        };
+        let Some((page, point)) = locate_page_point(
+            &doc.layout,
+            &doc.meta.pages,
+            core.scroll_x,
+            core.scroll_y,
+            x,
+            y,
+        ) else {
+            return false;
+        };
+        if doc
+            .meta
+            .links
+            .get(page)
+            .is_some_and(|links| hit_link(links, point).is_some())
+        {
+            return true;
+        }
+        core.qr_cache
+            .get(&page)
+            .is_some_and(|codes| hit_qr(codes, point).is_some())
+    }
+
+    fn set_hover_clickable(&self, clickable: bool) {
+        if self.hover_clickable.replace(clickable) != clickable {
+            self.ui
+                .canvas
+                .set_cursor_from_name(Some(if clickable { "pointer" } else { "grab" }));
+        }
+    }
+
+    /// Updates the mouse pointer so links and already-decoded QR codes show a
+    /// hand cursor, while ordinary page areas keep the grab cursor.
+    pub fn refresh_hover_cursor(&self) {
+        if self.drag.get().is_some() || self.pinch.get().is_some() {
+            self.set_hover_clickable(false);
+            return;
+        }
+        let (x, y) = self.last_pointer.get();
+        let clickable = self.clickable_at(x as f32, y as f32);
+        self.set_hover_clickable(clickable);
+    }
+
+    fn activate_url(&self, url: &str) {
+        if let Err(message) = open_external_url(url) {
+            self.toast(&message);
+        }
+    }
+
+    fn request_qr_decode_at(&self, x: f32, y: f32) {
+        let request = {
+            let core = self.core.borrow();
+            let Some(doc) = core.doc.as_ref() else {
+                return;
+            };
+            let Some((page, point)) = locate_page_point(
+                &doc.layout,
+                &doc.meta.pages,
+                core.scroll_x,
+                core.scroll_y,
+                x,
+                y,
+            ) else {
+                return;
+            };
+            (core.generation, page, point)
+        };
+        let _ = self.worker_tx.send_blocking(Command::DecodeQr {
+            generation: request.0,
+            page: request.1,
+            x_pt: request.2.x,
+            y_pt: request.2.y,
+        });
+    }
+
+    pub fn on_canvas_press(&self) {
+        self.tap_moved.set(false);
+    }
+
     pub fn on_pointer_motion(self: &Rc<Self>, x: f64, y: f64) {
         self.last_pointer.set((x, y));
         if self.core.borrow().fullscreen && y < 48.0 {
             self.show_hud();
         }
+        self.refresh_hover_cursor();
     }
 
-    pub fn on_canvas_tap(self: &Rc<Self>, _x: f64, _y: f64) {
+    pub fn on_pointer_leave(self: &Rc<Self>) {
+        self.last_pointer.set((-10000.0, -10000.0));
+        self.set_hover_clickable(false);
+    }
+
+    pub fn on_canvas_tap(self: &Rc<Self>, x: f64, y: f64, presses: i32) {
+        if self.tap_moved.get() {
+            return;
+        }
         if self.core.borrow().fullscreen {
             self.show_hud();
         }
+        // A double click already fired its first activation; don't open twice.
+        if presses > 1 {
+            return;
+        }
+        let (xf, yf) = (x as f32, y as f32);
+        if let Some(url) = self.interactive_url_at(xf, yf) {
+            self.activate_url(&url);
+            return;
+        }
+        // No link annotation or cached QR under the pointer: let the worker
+        // scan a small crop around the tap for an unannotated QR image.
+        self.request_qr_decode_at(xf, yf);
     }
 
     /// Called every frame while an animation is active. Returns true to keep ticking.
@@ -1831,6 +2002,7 @@ mod tests {
                 .collect(),
             outline: vec![],
             title: None,
+            links: vec![],
         }
     }
 

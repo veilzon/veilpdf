@@ -1,6 +1,6 @@
 [package]
 name = "veilpdf"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 rust-version = "1.92"
 license = "MIT"
@@ -21,6 +21,7 @@ gtk = { package = "gtk4", version = "0.11", default-features = false, features =
 libadwaita = { version = "0.9", default-features = false, features = ["v1_2", "gtk_v4_6"] }
 pdfium-render = { version = "=0.9.7", default-features = false, features = ["pdfium_8179", "thread_safe"] }
 async-channel = "2"
+rqrr = { version = "0.11", default-features = false }
 
 [profile.release]
 opt-level = 3

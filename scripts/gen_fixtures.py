@@ -275,6 +275,85 @@ def build_heavy():
     return b.build(catalog, info)
 
 
+def build_links_qr():
+    """One-page fixture with URI link annotations, rejected annotations and
+    an unannotated QR code drawn as vector rectangles."""
+    qr_rows = [
+        "#######........#.###..#######",
+        "#.....#..##...##.#..#.#.....#",
+        "#.###.#...###....#..#.#.###.#",
+        "#.###.#..####..#..##..#.###.#",
+        "#.###.#....#...####...#.###.#",
+        "#.....#.#....#.#..###.#.....#",
+        "#######.#.#.#.#.#.#.#.#######",
+        ".........####.#.##.##........",
+        "#..#.##.#...##......##.#.....",
+        ".#.##...#.#..##.###.#.#..#..#",
+        "..#.#.#.##..##..#.##...#####.",
+        "....#......#.##......#.##.##.",
+        ".###.###..##.##.##.####..#.##",
+        ".#..#..####...#..#.#.#.......",
+        ".....##....#.#...#..##..#####",
+        "#.#....##...##.###.###.#.#.#.",
+        "....#.#.#...###..#..##.....#.",
+        ".##..#.###..#.#.#....###.#..#",
+        "#.###.##..#..#...#...##.#..##",
+        "..#.#..###.#.#..##.##.###..##",
+        "#.#.####.#.##.#...#######.#..",
+        "........##.#.#..#..##...#.###",
+        "#######..###.##.#...#.#.#..#.",
+        "#.....#.###.##..#.#.#...####.",
+        "#.###.#...###.##.#..#####....",
+        "#.###.#.##...##.#######.####.",
+        "#.###.#..####...###.....###.#",
+        "#.....#..###.....####.#....#.",
+        "#######.#####...##..#.####.#.",
+    ]
+    page_w, page_h = 600.0, 800.0
+    cell = 5.0
+    qx, qy_top = 300.0, 480.0
+    ops = ["1 1 1 rg", f"0 0 {page_w:g} {page_h:g} re f", "0 0 0 rg"]
+    for r, row in enumerate(qr_rows):
+        for c, ch in enumerate(row):
+            if ch == "#":
+                x0 = qx + c * cell
+                y0 = page_h - (qy_top + (r + 1) * cell)
+                ops.append(f"{x0:g} {y0:g} {cell:g} {cell:g} re f")
+    content = ("\n".join(ops) + "\n").encode("ascii")
+
+    b = PdfBuilder()
+    catalog = b.reserve()
+    pages = b.reserve()
+    page = b.reserve()
+    contents = b.add(b"")
+    b.stream(contents, "", content, compress=False)
+    link1 = b.add(
+        f"<< /Type /Annot /Subtype /Link /Rect [50 650 200 700] /Border [0 0 0] "
+        f"/A << /S /URI /URI (https://example.com/veilpdf-link?x=1) >> >>"
+    )
+    link2 = b.add(
+        "<< /Type /Annot /Subtype /Link /Rect [50 550 220 600] /Border [0 0 0] "
+        "/A << /S /URI /URI (mailto:ogrenci@example.com) >> >>"
+    )
+    rejected = b.add(
+        "<< /Type /Annot /Subtype /Link /Rect [250 650 400 700] /Border [0 0 0] "
+        "/A << /S /URI /URI (javascript:alert\\(1\\)) >> >>"
+    )
+    internal = b.add(
+        f"<< /Type /Annot /Subtype /Link /Rect [250 550 400 600] /Border [0 0 0] "
+        f"/Dest [{page} 0 R /Fit] >>"
+    )
+    b.put(
+        page,
+        f"<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 600 800] "
+        f"/Resources << >> /Contents {contents} 0 R "
+        f"/Annots [{link1} 0 R {link2} 0 R {rejected} 0 R {internal} 0 R] >>",
+    )
+    b.put(pages, f"<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>")
+    b.put(catalog, f"<< /Type /Catalog /Pages {pages} 0 R >>")
+    return b.build(catalog)
+
+
 def main():
     out_dir = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "..", "tests", "fixtures"
@@ -286,8 +365,12 @@ def main():
     heavy = build_heavy()
     with open(os.path.join(out_dir, "heavy.pdf"), "wb") as f:
         f.write(heavy)
-    print(f"sample.pdf: {len(sample)} bytes")
-    print(f"heavy.pdf:  {len(heavy)} bytes")
+    links_qr = build_links_qr()
+    with open(os.path.join(out_dir, "links_qr.pdf"), "wb") as f:
+        f.write(links_qr)
+    print(f"sample.pdf:   {len(sample)} bytes")
+    print(f"heavy.pdf:    {len(heavy)} bytes")
+    print(f"links_qr.pdf: {len(links_qr)} bytes")
 
 
 if __name__ == "__main__":

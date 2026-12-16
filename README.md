@@ -17,7 +17,8 @@ Okular'daki sürekli aşağı kaydırma düzenini ve alışkanlıklarını temel
 - **Dokunmatik öncelikli:** Tek parmakla sürükleyip **ataletle** kaydırma (dokunmatiği fare gibi bildiren eski ETAP sürücülerinde de çalışır), destekleyen tahtalarda iki parmak pinch zoom, büyük dokunma hedefleri, fare tekerleği ve klavye desteği.
 - **Yüksek kalite, donmayan zoom:** Sayfalar **döşemeli (tile) vektör render** ile çizilir. 400%–800% zoom'da tüm sayfa dev bir bitmap'e dönüştürülmez; yalnızca ekranda görünen 512×512 px'lik döşemeler PDFium tarafından vektör olarak yeniden çizilir. Metinler her zoom seviyesinde keskindir; büyük gömülü görsellerde bellek sınırlı kalır.
 - **Anında his:** Her sayfa için 900 px genişliğinde ön izleme arkada hazırlanır; kaydırma sırasında bu katman anında hareket eder, net döşemeler hareket durunca merkeze yakınlık sırasına göre gelir. Arayüz iş parçacığı hiçbir zaman PDF render beklemez.
-- **Metin seçimi yok:** Sayfalar özel bir tuvalde piksel olarak çizilir; seçim, kopyalama, imleç veya metin katmanı yoktur. Sürükleme her zaman kaydırır.
+- **Metin seçimi yok:** Sayfalar özel bir tuvalde piksel olarak çizilir; seçim, kopyalama, imleç veya metin katmanı yoktur. Sürükleme her zaman kaydırır (sabit dokunma/tıklama bağlantı veya QR açar).
+- **Tıklanabilir bağlantılar ve QR kodları:** Sayfa içindeki `http`, `https` ve `mailto` bağlantıları ile QR kodları tek dokunuş/tıklamayla varsayılan tarayıcıda açılır (`xdg-open`, yoksa `gio open`). Bağlantı açıklaması taşımayan QR görselleri (ör. kapaktaki QR) dokunulan noktanın çevresinden PDFium ile taranıp `rqrr` ile çözülür; ek sistem bağımlılığı yoktur. Sürükleme yine kaydırır; imleç bağlantı/QR üzerinde el işaretine döner.
 - **Tam ekran sunum:** Üst çubuk, kenar çubuğu ve durum çubuğu gizlenir; üstte ortaya çıkan yüzer kontrol çubuğu (‹ sayfa ›, −, yüzde, +, çık) 3 saniye sonra kendiliğinden gizlenir, ekrana dokununca geri gelir. Ekran uykusu GTK inhibit ile engellenir. `F5`/`F11`/`Esc`.
 - **Tek tıkla varsayılan PDF okuyucu:** Karşılama ekranındaki "Varsayılan PDF okuyucu yap" düğmesi veya menüdeki aynı adlı eylem; gerekirse kullanıcı dizinine `.desktop` ve ikonları kurar, `xdg-mime` ile `application/pdf` (ve `application/x-pdf`) eşlemesini ayarlar. Yalnızca kullanıcının kendi oturumunu etkiler.
 - **Karşılama ekranı:** Logo, büyük "PDF Aç" düğmesi, varsayılan okuyucu düğmesi ve son açılan 6 belge. PDF'yi pencereye sürükleyip bırakmak da mümkün.
@@ -27,11 +28,11 @@ Okular'daki sürekli aşağı kaydırma düzenini ve alışkanlıklarını temel
 
 ## Kurulum (Pardus 23 / ETAP 23)
 
-1. [Releases](https://github.com/veilzon/veilpdf/releases) sayfasından (veya Actions çalışmasının `veilpdf-deb` artifact'ından) `veilpdf_0.1.1_amd64.deb` dosyasını indirin.
+1. [Releases](https://github.com/veilzon/veilpdf/releases) sayfasından (veya Actions çalışmasının `veilpdf-deb` artifact'ından) `veilpdf_0.1.2_amd64.deb` dosyasını indirin.
 2. Kurun:
 
    ```bash
-   sudo apt install ./veilpdf_0.1.1_amd64.deb
+   sudo apt install ./veilpdf_0.1.2_amd64.deb
    ```
 
    veya dosya yöneticisinde çift tıklayıp Pardus Paket Kurucu ile açın.
@@ -53,6 +54,7 @@ Okular'daki sürekli aşağı kaydırma düzenini ve alışkanlıklarını temel
 | PDF aç | "Aç" düğmesi, karşılama ekranındaki "PDF Aç", pencereye sürükle-bırak | Ctrl+O |
 | Tam ekran | Sağ üstteki tam ekran düğmesi | F5 / F11, çıkmak için Esc |
 | Kenar çubuğu | Sol üstteki liste düğmesi | — |
+| Bağlantı / QR aç | Sayfadaki bağlantıya veya QR koduna tıkla/dokun (sürükleme kaydırır) | — |
 
 Sayfa numarası kutusuna gidilecek sayfa yazılıp **Enter**'a basılır. Sayfa kutusu odaktayken yazılanlar kısayol olarak yorumlanmaz.
 
@@ -62,7 +64,8 @@ Sayfa numarası kutusuna gidilecek sayfa yazılıp **Enter**'a basılır. Sayfa 
 - **İki katmanlı gösterim:** Her sayfa için 900 px genişliğinde temel ön izleme (`Base`) + görünür alan için 512×512 px döşemeler (`Tile`). Döşemeler `FPDF_RenderPageBitmapWithMatrix` ile yalnızca ilgili bölge için çizilir; tam sayfa yüksek çözünürlüklü bitmap hiç ayrılmaz. Böylece 800% zoom'da bile bellek zoom'la patlamaz.
 - **Önbellek bütçeleri:** Temel ön izlemeler 40 MiB, döşemeler 64 MiB LRU bütçesiyle sınırlıdır; ekranda görünenler pinlenir. PDFium'un görsel önbelleği `FPDF_RENDER_LIMITEDIMAGECACHE` ile sınırlanır.
 - **İş önceliği:** Görünür sayfaların temel ön izlemeleri → komşu sayfa temel ön izlemeleri → ekran merkezine yakın döşemeler → küçük resimler. Jest sürerken (sürükleme, pinch, tekerlek yumuşatma) yeni döşeme istenmez; yalnızca temel ön izlemeler istenir. Yeni görünüm geldiğinde bekleyen iş kuyruğu anında değiştirilir.
-- **Dokunmatik:** Özel tuval `GestureDrag` + atalet, `GestureZoom` (pinch) ve `EventControllerScroll` kullanır. Pinch'te dokunulan nokta çapa alınır; zoom sırasında içerik parmakların altında sabit kalır. İki parmak hareketi tek parmak sürüklemeyi iptal eder.
+- **Dokunmatik:** Özel tuval `GestureDrag` + atalet, `GestureZoom` (pinch), `GestureClick` ve `EventControllerScroll` kullanır. `GestureClick`, `GestureDrag` ile gruplanır; yalnızca sabit dokunma/tıklama bağlantı/QR açar, sürükleme kaydırır. Pinch'te dokunulan nokta çapa alınır; zoom sırasında içerik parmakların altında sabit kalır. İki parmak hareketi tek parmak sürüklemeyi iptal eder.
+- **Bağlantı ve QR işleme:** Açılışta her sayfanın URI link açıklamaları PDFium'dan çıkarılır (dahili sayfa atlama linkleri kapsam dışı). Bağlantı dikdörtgeni tutmayan dokunuşlarda işçi, dokunulan noktanın çevresinde ±160 pt'lik bir bölgeyi 2,5 px/pt ile render edip `rqrr` ile QR arar; yalnızca dokunulan nokta çözülen QR dörtgeninin içindeyse açar. Çözülen QR'lar sayfa başına bellekte önbelleklenir; yalnızca `http`, `https`, `mailto` şemaları kabul edilir.
 - **GTK 4.8 / libadwaita 1.2 uyumu:** `gtk4` yalnızca `v4_8`, `libadwaita` yalnızca `v1_2` + `gtk_v4_6` özellikleriyle derlenir; daha yeni API'ler kullanılmaz. Bu nedenle ikili Pardus 23'teki GTK 4.8.3 / libadwaita 1.2.2 ile çalışır.
 
 ## Geliştirme
@@ -83,12 +86,12 @@ cargo build --release --locked
 ./target/release/veilpdf --self-test tests/fixtures/sample.pdf tests/fixtures/heavy.pdf
 xvfb-run -a -s "-screen 0 1366x900x24" env GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
   ./target/release/veilpdf --gui-smoke tests/fixtures/sample.pdf
-./scripts/build-deb.sh             # target/deb/veilpdf_0.1.1_amd64.deb (dpkg-dev gerekir)
+./scripts/build-deb.sh             # target/deb/veilpdf_0.1.2_amd64.deb (dpkg-dev gerekir)
 ```
 
 - `--self-test`: başsız render motoru testi; sayfa/döşeme sürelerini ve en büyük döşeme boyutunu raporlar. `heavy.pdf` 3200×2200 gömülü görsel ve yoğun metin içerir.
 - `--gui-smoke`: pencereyi açar, belgeyi yükler ve ~2,2 saniye sonra çıkar.
-- Test fixture'ları `scripts/gen_fixtures.py` ile yeniden üretilebilir (`tests/fixtures/sample.pdf`, `tests/fixtures/heavy.pdf`).
+- Test fixture'ları `scripts/gen_fixtures.py` ile yeniden üretilebilir (`tests/fixtures/sample.pdf`, `tests/fixtures/heavy.pdf`, `tests/fixtures/links_qr.pdf`). `links_qr.pdf` URI linkleri, reddedilmesi gereken `javascript:`/dahili linkleri ve açıklamasız bir QR kodu içerir.
 
 ### GitHub Actions
 

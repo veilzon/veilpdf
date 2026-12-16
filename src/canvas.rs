@@ -218,17 +218,36 @@ impl DocumentCanvas {
                 }
             });
         }
+        {
+            let weak = self.downgrade();
+            motion.connect_leave(move |_| {
+                if let Some(viewer) = weak.upgrade().and_then(|c| c.viewer_upgrade()) {
+                    viewer.on_pointer_leave();
+                }
+            });
+        }
         self.add_controller(motion);
 
         let click = gtk::GestureClick::new();
         {
             let weak = self.downgrade();
-            click.connect_released(move |_, _n, x, y| {
+            click.connect_pressed(move |_, _n, _x, _y| {
                 if let Some(viewer) = weak.upgrade().and_then(|c| c.viewer_upgrade()) {
-                    viewer.on_canvas_tap(x, y);
+                    viewer.on_canvas_press();
                 }
             });
         }
-        self.add_controller(click);
+        {
+            let weak = self.downgrade();
+            click.connect_released(move |_, n, x, y| {
+                if let Some(viewer) = weak.upgrade().and_then(|c| c.viewer_upgrade()) {
+                    viewer.on_canvas_tap(x, y, n);
+                }
+            });
+        }
+        self.add_controller(click.clone());
+        // A recognized drag cancels the click; a stationary tap/click still
+        // reaches `on_canvas_tap` to activate links/QR or reveal the HUD.
+        click.group_with(&drag);
     }
 }

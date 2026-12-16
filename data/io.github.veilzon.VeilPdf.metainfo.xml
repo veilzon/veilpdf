@@ -58,6 +58,12 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.1.2" date="2026-12-16">
+      <description>
+        <p>Clickable links and QR codes: URI link annotations and QR codes inside pages open in the default browser with a stationary tap or click, while dragging still scrolls. Unannotated QR images are scanned from a small crop around the tap with bundled pure-Rust rqrr; only http, https and mailto URLs are allowed.</p>
+        <p xml:lang="tr">Tıklanabilir bağlantılar ve QR kodları: Sayfa içindeki URI bağlantıları ve QR kodları sabit dokunma/tıklamayla varsayılan tarayıcıda açılır, sürükleme yine kaydırır. Açıklamasız QR görselleri dokunulan bölgenin çevresinden gömülü saf Rust rqrr ile taranır; yalnızca http, https ve mailto adreslerine izin verilir.</p>
+      </description>
+    </release>
     <release version="0.1.1" date="2026-12-16">
       <description>
         <p>Sharper text: Fit Width now uses the dominant page size instead of an isolated wide cover/spread, and page/tile textures snap to the device pixel grid to avoid fractional-offset blur.</p>

@@ -5,6 +5,7 @@ pub mod cache;
 pub mod canvas;
 pub mod default_reader;
 pub mod engine;
+pub mod links;
 pub mod model;
 pub mod recent;
 pub mod sidebar;

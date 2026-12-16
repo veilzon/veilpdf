@@ -21,7 +21,7 @@ use crate::model::{
 };
 use crate::recent;
 use crate::sidebar::SidebarUi;
-use crate::tiles::{page_px_size, tile_rect, visible_tiles, TILE_MARGIN_PX, TILE_PX};
+use crate::tiles::{page_px_size, tile_rect, visible_tiles, TileRect, TILE_MARGIN_PX, TILE_PX};
 
 pub const TILE_CACHE_BYTES: usize = 64 * 1024 * 1024;
 pub const BASE_CACHE_BYTES: usize = 40 * 1024 * 1024;
@@ -1695,10 +1695,10 @@ impl Viewer {
             if p.x >= vx1 || p.x + p.width <= vx0 || p.y >= vy1 || p.y + p.height <= vy0 {
                 continue;
             }
-            let sx = p.x - vx0;
-            let sy = p.y - vy0;
-            let pw = p.width;
-            let ph = p.height;
+            // Snap page and tile bounds to the device pixel grid; otherwise
+            // fractional scroll offsets make GTK resample 1:1 tiles with
+            // bilinear filtering and text looks soft.
+            let (sx, sy, pw, ph) = snapped_page_bounds(p.x, p.y, p.width, p.height, vx0, vy0, dpr);
 
             if pw <= 0.0 || ph <= 0.0 {
                 continue;
@@ -1759,16 +1759,57 @@ impl Viewer {
                         let Some(rect) = tile_rect(page_px, TILE_PX, col, row) else {
                             continue;
                         };
-                        let dx = sx + rect.x as f32 / dpr;
-                        let dy = sy + rect.y as f32 / dpr;
-                        let dw = rect.width as f32 / dpr;
-                        let dh = rect.height as f32 / dpr;
+                        let (dx, dy, dw, dh) = snapped_tile_bounds(sx, sy, rect, dpr);
                         snapshot.append_texture(tex, &graphene::Rect::new(dx, dy, dw, dh));
                     }
                 }
             }
         }
     }
+}
+
+/// Snaps a CSS-pixel coordinate to the device pixel grid so 1:1 textures are
+/// not softened by bilinear filtering at fractional offsets.
+fn snap_device_px(v: f32, dpr: f32) -> f32 {
+    let dpr = dpr.max(0.1);
+    (v * dpr).round() / dpr
+}
+
+/// Returns the page rectangle in viewport CSS pixels, with both edges snapped
+/// to whole device pixels.
+pub(crate) fn snapped_page_bounds(
+    page_x: f32,
+    page_y: f32,
+    page_w: f32,
+    page_h: f32,
+    scroll_x: f32,
+    scroll_y: f32,
+    dpr: f32,
+) -> (f32, f32, f32, f32) {
+    let dpr = dpr.max(0.1);
+    let x0 = snap_device_px(page_x - scroll_x, dpr);
+    let y0 = snap_device_px(page_y - scroll_y, dpr);
+    let x1 = snap_device_px(page_x + page_w - scroll_x, dpr);
+    let y1 = snap_device_px(page_y + page_h - scroll_y, dpr);
+    (x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+}
+
+/// Places a rendered tile relative to the snapped page origin. Because the
+/// page origin sits on the device grid and tile offsets are whole pixels, all
+/// tiles land on exact device pixels and stay contiguous.
+pub(crate) fn snapped_tile_bounds(
+    page_x: f32,
+    page_y: f32,
+    tile: TileRect,
+    dpr: f32,
+) -> (f32, f32, f32, f32) {
+    let dpr = dpr.max(0.1);
+    (
+        page_x + tile.x as f32 / dpr,
+        page_y + tile.y as f32 / dpr,
+        tile.width as f32 / dpr,
+        tile.height as f32 / dpr,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1931,6 +1972,51 @@ mod tests {
         }
         // Page 1 becomes visible when scrolling down, so its base is prefetched.
         assert!(jobs.contains(&RenderJob::Base { page: 1 }));
+    }
+
+    #[test]
+    fn textures_are_drawn_on_the_device_pixel_grid() {
+        // Fractional scroll offsets must not leak into texture placement.
+        let (x, y, w, h) = snapped_page_bounds(16.0, 16.0, 737.3, 1039.5, 0.0, 123.4, 1.0);
+        assert_eq!((x, y, w, h), (16.0, -107.0, 737.0, 1039.0));
+        assert!(x.fract() == 0.0 && y.fract() == 0.0 && w.fract() == 0.0 && h.fract() == 0.0);
+
+        // At DPR 2 snapped bounds still land on whole device pixels.
+        let (x, y, w, h) = snapped_page_bounds(10.3, 5.2, 100.2, 50.0, 0.4, 1.1, 2.0);
+        for v in [x, y, w, h] {
+            assert!(
+                (v * 2.0).fract().abs() < 1e-4,
+                "{v} is not on a device pixel"
+            );
+        }
+
+        // Adjacent tiles remain seamlessly contiguous after snapping.
+        let page = snapped_page_bounds(16.0, 16.0, 1168.0, 1650.0, 0.0, 7.3, 1.0);
+        let left = snapped_tile_bounds(
+            page.0,
+            page.1,
+            crate::tiles::TileRect {
+                x: 0,
+                y: 0,
+                width: 512,
+                height: 512,
+            },
+            1.0,
+        );
+        let right = snapped_tile_bounds(
+            page.0,
+            page.1,
+            crate::tiles::TileRect {
+                x: 512,
+                y: 0,
+                width: 512,
+                height: 512,
+            },
+            1.0,
+        );
+        assert_eq!(left.0 + left.2, right.0);
+        assert_eq!(left.1, right.1);
+        assert!(left.0.fract() == 0.0 && left.1.fract() == 0.0);
     }
 
     #[test]

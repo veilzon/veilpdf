@@ -91,6 +91,34 @@ pub fn clamp_zoom(zoom: f32) -> f32 {
     }
 }
 
+/// Minimum share of pages that must share a width for `FitWidth` to treat it
+/// as the document's reference width. This keeps a single wide cover/spread
+/// from shrinking every normal page, while documents with a meaningful number
+/// of differently sized pages still fit their widest page.
+const DOMINANT_WIDTH_SHARE: f32 = 0.8;
+
+/// Returns the mean width of the most common page width when it covers enough
+/// pages to represent the document, or `None` for mixed-size documents.
+fn dominant_page_width_pt(pages: &[PageInfo]) -> Option<f32> {
+    let mut buckets: Vec<(i32, usize, f32)> = Vec::new();
+    for raw in pages {
+        let width = raw.sanitized().width_pt;
+        let key = (width * 2.0).round() as i32; // 0.5 pt buckets
+        if let Some(bucket) = buckets.iter_mut().find(|b| b.0 == key) {
+            bucket.1 += 1;
+            bucket.2 += width;
+        } else {
+            buckets.push((key, 1, width));
+        }
+    }
+    let (_, count, sum) = *buckets.iter().max_by_key(|b| b.1)?;
+    if count as f32 >= pages.len() as f32 * DOMINANT_WIDTH_SHARE {
+        Some(sum / count as f32)
+    } else {
+        None
+    }
+}
+
 pub fn compute_fit_zoom(mode: ZoomMode, pages: &[PageInfo], view_w: f32, view_h: f32) -> f32 {
     if pages.is_empty() {
         return match mode {
@@ -100,7 +128,9 @@ pub fn compute_fit_zoom(mode: ZoomMode, pages: &[PageInfo], view_w: f32, view_h:
     }
 
     // Fit modes use the largest page in the document so the zoom level stays
-    // stable while scrolling through mixed portrait/landscape pages.
+    // stable while scrolling through mixed portrait/landscape pages. FitWidth
+    // prefers the dominant page width when there is one, so an isolated wide
+    // cover or spread does not shrink every normal page.
     let mut max_w = 1.0f32;
     let mut max_h = 1.0f32;
     for raw in pages {
@@ -108,12 +138,15 @@ pub fn compute_fit_zoom(mode: ZoomMode, pages: &[PageInfo], view_w: f32, view_h:
         max_w = max_w.max(page.width_pt * PT_TO_PX);
         max_h = max_h.max(page.height_pt * PT_TO_PX);
     }
+    let fit_w = dominant_page_width_pt(pages)
+        .map(|w| w * PT_TO_PX)
+        .unwrap_or(max_w);
 
     let avail_w = (view_w - 2.0 * SIDE_MARGIN).max(1.0);
     let avail_h = (view_h - TOP_MARGIN - BOTTOM_MARGIN).max(1.0);
 
     match mode {
-        ZoomMode::FitWidth => clamp_zoom(avail_w / max_w),
+        ZoomMode::FitWidth => clamp_zoom(avail_w / fit_w),
         ZoomMode::FitPage => clamp_zoom((avail_w / max_w).min(avail_h / max_h)),
         ZoomMode::Custom(z) => clamp_zoom(z),
     }
@@ -132,7 +165,13 @@ pub fn build_layout(pages: &[PageInfo], zoom: f32, view_w: f32, view_h: f32) -> 
         let page = raw.sanitized();
         let width = page.width_at(zoom);
         let height = page.height_at(zoom);
-        let x = (view_w - width) * 0.5;
+        // Narrow pages are centered; pages wider than the viewport start at
+        // the left margin so horizontal scrolling can reach both edges.
+        let x = if width + 2.0 * SIDE_MARGIN > view_w {
+            SIDE_MARGIN
+        } else {
+            (view_w - width) * 0.5
+        };
         boxes.push(PageBox {
             page: idx,
             x,
@@ -340,6 +379,67 @@ mod tests {
     }
 
     #[test]
+    fn fit_width_uses_dominant_page_width_over_cover_outlier() {
+        // Mirrors textbooks that contain one wide cover/spread among many
+        // normal single pages: the cover must not shrink every other page.
+        let mut ps = vec![
+            PageInfo {
+                width_pt: 552.756,
+                height_pt: 779.528,
+            };
+            9
+        ];
+        ps.insert(
+            0,
+            PageInfo {
+                width_pt: 1134.57,
+                height_pt: 779.528,
+            },
+        );
+        let (vw, vh) = (1366.0, 900.0);
+        let zoom = compute_fit_zoom(ZoomMode::FitWidth, &ps, vw, vh);
+        let expected = (vw - 2.0 * SIDE_MARGIN) / (552.756 * PT_TO_PX);
+        assert!((zoom - expected).abs() < 1e-5, "{zoom} vs {expected}");
+
+        // A page with the dominant size fills the viewport minus margins.
+        let layout = build_layout(&ps, zoom, vw, vh);
+        let normal = layout.pages[1];
+        assert!((normal.width - (vw - 2.0 * SIDE_MARGIN)).abs() < 0.01);
+        assert!((normal.x - SIDE_MARGIN).abs() < 0.01);
+        // The outlier cover is wider than the viewport and stays reachable.
+        let cover = layout.pages[0];
+        assert!(cover.width > vw);
+        assert!((cover.x - SIDE_MARGIN).abs() < 0.01);
+    }
+
+    #[test]
+    fn fit_width_falls_back_to_widest_without_dominant_size() {
+        // Only 50% of pages are landscape (< 80% threshold): keep fitting the
+        // widest page so mixed-orientation documents never overflow.
+        let ps = vec![
+            PageInfo {
+                width_pt: 595.0,
+                height_pt: 842.0,
+            },
+            PageInfo {
+                width_pt: 842.0,
+                height_pt: 595.0,
+            },
+            PageInfo {
+                width_pt: 595.0,
+                height_pt: 842.0,
+            },
+            PageInfo {
+                width_pt: 842.0,
+                height_pt: 595.0,
+            },
+        ];
+        let zoom = compute_fit_zoom(ZoomMode::FitWidth, &ps, 1000.0, 700.0);
+        let expected = (1000.0 - 2.0 * SIDE_MARGIN) / (842.0 * PT_TO_PX);
+        assert!((zoom - expected).abs() < 1e-5);
+    }
+
+    #[test]
     fn fit_modes_use_the_widest_and_tallest_pages() {
         let ps = pages(); // includes a 842x595 landscape page
         let zoom = compute_fit_zoom(ZoomMode::FitWidth, &ps, 1000.0, 700.0);
@@ -420,15 +520,21 @@ mod tests {
     }
 
     #[test]
-    fn wide_zoom_centers_page_and_allows_horizontal_scroll() {
+    fn wide_zoom_left_aligns_page_and_keeps_both_edges_reachable() {
         let ps = vec![pages()[0]];
-        let layout = build_layout(&ps, 3.0, 1000.0, 700.0);
+        let (vw, vh) = (1000.0, 700.0);
+        let layout = build_layout(&ps, 3.0, vw, vh);
         let p = layout.pages[0];
-        assert!(p.width > 1000.0);
-        assert!(p.x < 0.0);
-        assert!((p.x - (1000.0 - p.width) * 0.5).abs() < 0.01);
-        let (mx, _) = max_scroll(&layout, 1000.0, 700.0);
-        assert!((mx - (p.width + 2.0 * SIDE_MARGIN - 1000.0)).abs() < 0.01);
+        assert!(p.width > vw);
+        assert!((p.x - SIDE_MARGIN).abs() < 0.01);
+        let (mx, _) = max_scroll(&layout, vw, vh);
+        assert!((mx - (p.width + 2.0 * SIDE_MARGIN - vw)).abs() < 0.01);
+        // At the left end the left page margin is visible...
+        let (sx0, _) = clamp_scroll(0.0, 0.0, &layout, vw, vh);
+        assert!((p.x - sx0 - SIDE_MARGIN).abs() < 0.01);
+        // ...and at the right end the right page margin is visible.
+        let (sx1, _) = clamp_scroll(mx, 0.0, &layout, vw, vh);
+        assert!((p.x + p.width - sx1 - (vw - SIDE_MARGIN)).abs() < 0.01);
     }
 
     #[test]

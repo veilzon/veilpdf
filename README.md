@@ -12,7 +12,7 @@ Okular'daki sürekli aşağı kaydırma düzenini ve alışkanlıklarını temel
 
 ## Özellikler
 
-- **Okular tarzı sürekli kaydırma:** Sayfalar alt alta, gri zemin üzerinde; varsayılan zoom "Genişliğe Sığdır" (belgedeki en geniş sayfaya göre; tüm sayfalar sığar).
+- **Okular tarzı sürekli kaydırma:** Sayfalar alt alta, gri zemin üzerinde; varsayılan zoom "Genişliğe Sığdır". Sayfaların büyük çoğunluğu tek genişlikteyse bu genişlik esas alınır (tek tük geniş kapak/spread sayfaları yatay kaydırılır); belirgin bir baskın boyut yoksa en geniş sayfaya göre sığdırılır. Sayfalar cihaz pikseli gridine hizalanarak çizilir, böylece kesirli kaydırma/zoom koordinatları metni bulanıklaştırmaz.
 - **Okular tarzı yerleşim:** Üstte tek araç çubuğu (Aç, kenar çubuğu, sayfa numarası, zoom −/yüzde/+ , tam ekran, menü), solda **Sayfalar** (küçük resimler) ve **İçindekiler** (PDF yer imleri) sekmeleri, altta ince durum çubuğu.
 - **Dokunmatik öncelikli:** Tek parmakla sürükleyip **ataletle** kaydırma (dokunmatiği fare gibi bildiren eski ETAP sürücülerinde de çalışır), destekleyen tahtalarda iki parmak pinch zoom, büyük dokunma hedefleri, fare tekerleği ve klavye desteği.
 - **Yüksek kalite, donmayan zoom:** Sayfalar **döşemeli (tile) vektör render** ile çizilir. 400%–800% zoom'da tüm sayfa dev bir bitmap'e dönüştürülmez; yalnızca ekranda görünen 512×512 px'lik döşemeler PDFium tarafından vektör olarak yeniden çizilir. Metinler her zoom seviyesinde keskindir; büyük gömülü görsellerde bellek sınırlı kalır.

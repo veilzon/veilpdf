@@ -20,8 +20,11 @@ pub const BASE_WIDTH_PX: u32 = 900;
 /// Width in device pixels of sidebar thumbnails.
 pub const THUMB_WIDTH_PX: u32 = 160;
 
-/// Render flags from `fpdfview.h`: draw annotation appearances and cap PDFium's
-/// decoded-image cache so huge embedded images cannot exhaust memory.
+/// Render flags from `fpdfview.h`: draw annotation appearances and cap
+/// PDFium's decoded-image cache so huge embedded images cannot exhaust memory.
+/// The prebuilt Linux PDFium ignores `FPDF_LCD_TEXT` (verified pixel-identical
+/// with and without it), so text stays grayscale-antialiased at 1:1 tiles;
+/// sharpness comes from fit-width sizing and device-pixel alignment instead.
 const FPDF_ANNOT_FLAG: i32 = 0x01;
 const FPDF_RENDER_LIMITEDIMAGECACHE_FLAG: i32 = 0x200;
 const RENDER_FLAGS: i32 = FPDF_ANNOT_FLAG | FPDF_RENDER_LIMITEDIMAGECACHE_FLAG;

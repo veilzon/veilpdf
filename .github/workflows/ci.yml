@@ -26,7 +26,7 @@ jobs:
             build-essential ca-certificates curl pkg-config git file binutils \
             libgtk-4-dev libadwaita-1-dev libglib2.0-dev \
             desktop-file-utils appstream xdg-utils shared-mime-info \
-            xvfb dbus-x11 fonts-dejavu-core python3
+            xvfb xauth dbus-x11 fonts-dejavu-core python3
 
       - name: Checkout
         uses: actions/checkout@v4

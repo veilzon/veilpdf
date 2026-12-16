@@ -58,6 +58,12 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.1.1" date="2026-12-16">
+      <description>
+        <p>Sharper text: Fit Width now uses the dominant page size instead of an isolated wide cover/spread, and page/tile textures snap to the device pixel grid to avoid fractional-offset blur.</p>
+        <p xml:lang="tr">Daha keskin metin: Genişliğe Sığdır artık tek tük geniş kapak/spread yerine baskın sayfa boyutunu kullanıyor; sayfa/döşeme dokuları cihaz pikseli gridine hizalanarak kesirli konumlardan kaynaklanan bulanıklık giderildi.</p>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-16">
       <description>
         <p>First release: PDFium tiled renderer, libadwaita UI, touch gestures, thumbnails, outline, fullscreen HUD and default-reader setup.</p>

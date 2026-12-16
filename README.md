@@ -27,11 +27,11 @@ Okular'daki sürekli aşağı kaydırma düzenini ve alışkanlıklarını temel
 
 ## Kurulum (Pardus 23 / ETAP 23)
 
-1. [Releases](https://github.com/veilzon/veilpdf/releases) sayfasından (veya Actions çalışmasının `veilpdf-deb` artifact'ından) `veilpdf_0.1.0_amd64.deb` dosyasını indirin.
+1. [Releases](https://github.com/veilzon/veilpdf/releases) sayfasından (veya Actions çalışmasının `veilpdf-deb` artifact'ından) `veilpdf_0.1.1_amd64.deb` dosyasını indirin.
 2. Kurun:
 
    ```bash
-   sudo apt install ./veilpdf_0.1.0_amd64.deb
+   sudo apt install ./veilpdf_0.1.1_amd64.deb
    ```
 
    veya dosya yöneticisinde çift tıklayıp Pardus Paket Kurucu ile açın.
@@ -83,7 +83,7 @@ cargo build --release --locked
 ./target/release/veilpdf --self-test tests/fixtures/sample.pdf tests/fixtures/heavy.pdf
 xvfb-run -a -s "-screen 0 1366x900x24" env GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
   ./target/release/veilpdf --gui-smoke tests/fixtures/sample.pdf
-./scripts/build-deb.sh             # target/deb/veilpdf_0.1.0_amd64.deb (dpkg-dev gerekir)
+./scripts/build-deb.sh             # target/deb/veilpdf_0.1.1_amd64.deb (dpkg-dev gerekir)
 ```
 
 - `--self-test`: başsız render motoru testi; sayfa/döşeme sürelerini ve en büyük döşeme boyutunu raporlar. `heavy.pdf` 3200×2200 gömülü görsel ve yoğun metin içerir.

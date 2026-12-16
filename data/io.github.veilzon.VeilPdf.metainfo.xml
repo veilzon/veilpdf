@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.veilzon.VeilPdf</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>VeilPDF</name>
+  <summary>Fast, touch-friendly PDF reader</summary>
+  <summary xml:lang="tr">Hızlı, dokunmatik dostu PDF okuyucu</summary>
+  <description>
+    <p>
+      VeilPDF is a fast, lightweight PDF reader built with Rust, libadwaita and PDFium for
+      Pardus 23 and Pardus ETAP 23 interactive whiteboards.
+    </p>
+    <p xml:lang="tr">
+      VeilPDF; Pardus 23 ve Pardus ETAP 23 etkileşimli tahtalar için Rust, libadwaita ve PDFium
+      ile geliştirilmiş hızlı, hafif ve dokunmatik dostu bir PDF okuyucudur.
+    </p>
+    <ul>
+      <li>Okular-style continuous vertical scrolling</li>
+      <li>Thumbnails and table of contents sidebar</li>
+      <li>Touch dragging with inertia, pinch zoom and on-screen zoom buttons</li>
+      <li>Tiled vector rendering: crisp text at high zoom without freezing</li>
+      <li>Fullscreen presentation mode with auto-hiding controls</li>
+      <li>One-click option to become the default PDF reader</li>
+      <li xml:lang="tr">Okular tarzı sürekli aşağı kaydırma</li>
+      <li xml:lang="tr">Küçük resimler ve İçindekiler kenar çubuğu</li>
+      <li xml:lang="tr">Ataletli parmakla kaydırma, pinch zoom ve ekran üstü zoom düğmeleri</li>
+      <li xml:lang="tr">Döşemeli vektör render: yüksek zoom'da net metin, donma yok</li>
+      <li xml:lang="tr">Kendiliğinden gizlenen kontrollerle tam ekran sunum</li>
+      <li xml:lang="tr">Tek tıkla varsayılan PDF okuyucu yapma</li>
+    </ul>
+  </description>
+  <developer id="io.github.veilzon">
+    <name>veilzon</name>
+  </developer>
+  <launchable type="desktop-id">io.github.veilzon.VeilPdf.desktop</launchable>
+  <provides>
+    <binary>veilpdf</binary>
+    <mediatype>application/pdf</mediatype>
+    <mediatype>application/x-pdf</mediatype>
+  </provides>
+  <categories>
+    <category>Office</category>
+    <category>Viewer</category>
+  </categories>
+  <url type="homepage">https://github.com/veilzon/veilpdf</url>
+  <url type="bugtracker">https://github.com/veilzon/veilpdf/issues</url>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Okular-style continuous reading with thumbnails</caption>
+      <caption xml:lang="tr">Küçük resimlerle Okular tarzı sürekli okuma</caption>
+      <image>https://raw.githubusercontent.com/veilzon/veilpdf/main/docs/screenshots/viewer.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Welcome screen and default reader setup</caption>
+      <caption xml:lang="tr">Karşılama ekranı ve varsayılan okuyucu ayarı</caption>
+      <image>https://raw.githubusercontent.com/veilzon/veilpdf/main/docs/screenshots/welcome.png</image>
+    </screenshot>
+  </screenshots>
+  <releases>
+    <release version="0.1.0" date="2026-12-16">
+      <description>
+        <p>First release: PDFium tiled renderer, libadwaita UI, touch gestures, thumbnails, outline, fullscreen HUD and default-reader setup.</p>
+        <p xml:lang="tr">İlk sürüm: PDFium döşemeli render, libadwaita arayüzü, dokunmatik jestler, küçük resimler, içindekiler, tam ekran HUD ve varsayılan okuyucu ayarı.</p>
+      </description>
+    </release>
+  </releases>
+  <content_rating type="oars-1.1"/>
+</component>

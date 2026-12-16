@@ -2,8 +2,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use veilpdf::engine::{
-    resolve_pdfium_path, spawn_worker, Command, Event, RenderJob, RenderKey, Renderer, BASE_WIDTH_PX,
-    THUMB_WIDTH_PX,
+    resolve_pdfium_path, spawn_worker, Command, Event, RenderJob, RenderKey, Renderer,
+    BASE_WIDTH_PX, THUMB_WIDTH_PX,
 };
 use veilpdf::tiles::{page_px_size, tile_count, tile_rect, TILE_PX};
 
@@ -14,7 +14,8 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 fn new_renderer() -> Renderer {
-    let lib = resolve_pdfium_path().expect("libpdfium.so bulunamadı (vendor/pdfium veya VEILPDF_PDFIUM_PATH)");
+    let lib = resolve_pdfium_path()
+        .expect("libpdfium.so bulunamadı (vendor/pdfium veya VEILPDF_PDFIUM_PATH)");
     Renderer::new(&lib).expect("PDFium yüklenemedi")
 }
 
@@ -32,7 +33,10 @@ fn opens_sample_with_metadata_and_outline() {
 
     let titles: Vec<_> = meta.outline.iter().map(|e| e.title.as_str()).collect();
     assert!(titles.contains(&"Bölüm 1: Giriş"), "outline: {titles:?}");
-    assert!(titles.contains(&"1.1 Renkler ve çizgiler"), "outline: {titles:?}");
+    assert!(
+        titles.contains(&"1.1 Renkler ve çizgiler"),
+        "outline: {titles:?}"
+    );
     assert!(titles.contains(&"Ek: Manzara sayfa"), "outline: {titles:?}");
 
     let child = meta
@@ -89,19 +93,28 @@ fn base_render_has_expected_size_orientation_and_colors() {
     let red = base
         .pixel_bgr(((80.0 + 90.0) * s) as u32, ((842.0 - 765.0) * s) as u32)
         .unwrap();
-    assert!(red.2 > 170 && red.1 < 90 && red.0 < 90, "top-left should be red, got BGR {red:?}");
+    assert!(
+        red.2 > 170 && red.1 < 90 && red.0 < 90,
+        "top-left should be red, got BGR {red:?}"
+    );
 
     // PDF blue block: x 340..520, y 80..210 => bottom-right in image.
     let blue = base
         .pixel_bgr(((340.0 + 90.0) * s) as u32, ((842.0 - 145.0) * s) as u32)
         .unwrap();
-    assert!(blue.0 > 150 && blue.2 < 80, "bottom-right should be blue, got BGR {blue:?}");
+    assert!(
+        blue.0 > 150 && blue.2 < 80,
+        "bottom-right should be blue, got BGR {blue:?}"
+    );
 
     // Plain paper in the middle.
     let paper = base
         .pixel_bgr((297.0 * s) as u32, ((842.0 - 600.0) * s) as u32)
         .unwrap();
-    assert!(paper.0 > 240 && paper.1 > 240 && paper.2 > 240, "middle should be white, got {paper:?}");
+    assert!(
+        paper.0 > 240 && paper.1 > 240 && paper.2 > 240,
+        "middle should be white, got {paper:?}"
+    );
 }
 
 #[test]
@@ -157,7 +170,15 @@ fn tiles_match_full_page_render_at_high_zoom() {
                     tile_px: TILE_PX,
                 })
                 .unwrap();
-            assert_eq!(tile.key, RenderKey::Tile { page, col, row, scale_q });
+            assert_eq!(
+                tile.key,
+                RenderKey::Tile {
+                    page,
+                    col,
+                    row,
+                    scale_q
+                }
+            );
             assert_eq!((tile.width, tile.height), (rect.width, rect.height));
             assert_eq!(tile.bgra.len(), (rect.width * rect.height * 4) as usize);
             for ty in 0..rect.height {
@@ -171,7 +192,10 @@ fn tiles_match_full_page_render_at_high_zoom() {
                     for tx in 0..rect.width {
                         let src = ((ty * rect.width + tx) * 4) as usize;
                         let dst = ((((rect.y + ty) * px.0) + rect.x + tx) * 4) as usize;
-                        let in_band = tx < AA_BAND_PX || tx >= rect.width - 2 || ty < 2 || ty >= rect.height - 2;
+                        let in_band = tx < AA_BAND_PX
+                            || tx >= rect.width - 2
+                            || ty < 2
+                            || ty >= rect.height - 2;
                         let mut worst = 0i32;
                         for c in 0..3 {
                             let d = (tile.bgra[src + c] as i32 - full.bgra[dst + c] as i32).abs();
@@ -212,7 +236,10 @@ fn tiles_match_full_page_render_at_high_zoom() {
         let i = ((100u32 * px.0 + 300u32) * 4) as usize;
         (stitched[i], stitched[i + 1], stitched[i + 2])
     })();
-    assert!(red.2 > 170 && red.0 < 90, "stitched image lost orientation: {red:?}");
+    assert!(
+        red.2 > 170 && red.0 < 90,
+        "stitched image lost orientation: {red:?}"
+    );
 }
 
 #[test]
@@ -243,8 +270,14 @@ fn heavy_image_tiles_stay_bounded_in_size() {
         .chunks_exact(4)
         .filter(|p| p[0] < 245 || p[1] < 245 || p[2] < 245)
         .count();
-    assert!(non_white > (tile.width * tile.height) as usize / 4, "tile looks blank");
-    assert!(elapsed < Duration::from_secs(10), "heavy tile took {elapsed:?}");
+    assert!(
+        non_white > (tile.width * tile.height) as usize / 4,
+        "tile looks blank"
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "heavy tile took {elapsed:?}"
+    );
 }
 
 #[test]
@@ -308,7 +341,9 @@ fn worker_supersedes_pending_jobs_and_reports_failures() {
                 assert_eq!(meta.pages.len(), 4);
                 opened = true;
             }
-            Ok(Event::Rendered { generation, image, .. }) => {
+            Ok(Event::Rendered {
+                generation, image, ..
+            }) => {
                 assert_eq!(generation, 7);
                 rendered.push(image.key);
             }
@@ -340,7 +375,9 @@ fn worker_supersedes_pending_jobs_and_reports_failures() {
         })
         .unwrap();
     match evt_rx.recv_blocking() {
-        Ok(Event::Rendered { generation, image, .. }) => {
+        Ok(Event::Rendered {
+            generation, image, ..
+        }) => {
             assert_eq!(generation, 7);
             assert_eq!(image.key, RenderKey::Thumb { page: 1 });
         }
@@ -355,7 +392,10 @@ fn worker_supersedes_pending_jobs_and_reports_failures() {
         })
         .unwrap();
     match evt_rx.recv_blocking() {
-        Ok(Event::Failed { generation, message }) => {
+        Ok(Event::Failed {
+            generation,
+            message,
+        }) => {
             assert_eq!(generation, 8);
             assert!(!message.is_empty());
         }

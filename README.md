@@ -1,0 +1,106 @@
+# VeilPDF
+
+[![CI](https://github.com/veilzon/veilpdf/actions/workflows/ci.yml/badge.svg)](https://github.com/veilzon/veilpdf/actions/workflows/ci.yml)
+
+<img src="data/icons/io.github.veilzon.VeilPdf-256.png" width="140" align="right" alt="VeilPDF logosu">
+
+**Pardus 23 ve Pardus ETAP 23 akıllı tahtalar için Rust + libadwaita + PDFium ile yazılmış hızlı, dokunmatik dostu PDF okuyucu.**
+
+Okular'daki sürekli aşağı kaydırma düzenini ve alışkanlıklarını temel alır; arayüzü libadwaita ile modern ve sade kalır. Metin seçimi, not alma, form doldurma gibi yükler yoktur: yalnızca hızlı ve akıcı PDF görüntüleme.
+
+![VeilPDF okuyucu ekranı](docs/screenshots/viewer.png)
+
+## Özellikler
+
+- **Okular tarzı sürekli kaydırma:** Sayfalar alt alta, gri zemin üzerinde; varsayılan zoom "Genişliğe Sığdır" (belgedeki en geniş sayfaya göre; tüm sayfalar sığar).
+- **Okular tarzı yerleşim:** Üstte tek araç çubuğu (Aç, kenar çubuğu, sayfa numarası, zoom −/yüzde/+ , tam ekran, menü), solda **Sayfalar** (küçük resimler) ve **İçindekiler** (PDF yer imleri) sekmeleri, altta ince durum çubuğu.
+- **Dokunmatik öncelikli:** Tek parmakla sürükleyip **ataletle** kaydırma (dokunmatiği fare gibi bildiren eski ETAP sürücülerinde de çalışır), destekleyen tahtalarda iki parmak pinch zoom, büyük dokunma hedefleri, fare tekerleği ve klavye desteği.
+- **Yüksek kalite, donmayan zoom:** Sayfalar **döşemeli (tile) vektör render** ile çizilir. 400%–800% zoom'da tüm sayfa dev bir bitmap'e dönüştürülmez; yalnızca ekranda görünen 512×512 px'lik döşemeler PDFium tarafından vektör olarak yeniden çizilir. Metinler her zoom seviyesinde keskindir; büyük gömülü görsellerde bellek sınırlı kalır.
+- **Anında his:** Her sayfa için 900 px genişliğinde ön izleme arkada hazırlanır; kaydırma sırasında bu katman anında hareket eder, net döşemeler hareket durunca merkeze yakınlık sırasına göre gelir. Arayüz iş parçacığı hiçbir zaman PDF render beklemez.
+- **Metin seçimi yok:** Sayfalar özel bir tuvalde piksel olarak çizilir; seçim, kopyalama, imleç veya metin katmanı yoktur. Sürükleme her zaman kaydırır.
+- **Tam ekran sunum:** Üst çubuk, kenar çubuğu ve durum çubuğu gizlenir; üstte ortaya çıkan yüzer kontrol çubuğu (‹ sayfa ›, −, yüzde, +, çık) 3 saniye sonra kendiliğinden gizlenir, ekrana dokununca geri gelir. Ekran uykusu GTK inhibit ile engellenir. `F5`/`F11`/`Esc`.
+- **Tek tıkla varsayılan PDF okuyucu:** Karşılama ekranındaki "Varsayılan PDF okuyucu yap" düğmesi veya menüdeki aynı adlı eylem; gerekirse kullanıcı dizinine `.desktop` ve ikonları kurar, `xdg-mime` ile `application/pdf` (ve `application/x-pdf`) eşlemesini ayarlar. Yalnızca kullanıcının kendi oturumunu etkiler.
+- **Karşılama ekranı:** Logo, büyük "PDF Aç" düğmesi, varsayılan okuyucu düğmesi ve son açılan 6 belge. PDF'yi pencereye sürükleyip bırakmak da mümkün.
+- **Çevrimdışı ve bağımsız çalışma:** PDFium (`libpdfium.so`) `.deb` paketinin içinde gelir; Pardus 23'te ek kurulum gerekmez. Pardus 23'ün X11/Cinnamon tabanına ve düşük donanımlı (2 GB RAM) ETAP tahtalarına göre tasarlanmıştır.
+
+![VeilPDF karşılama ekranı](docs/screenshots/welcome.png)
+
+## Kurulum (Pardus 23 / ETAP 23)
+
+1. [Releases](https://github.com/veilzon/veilpdf/releases) sayfasından (veya Actions çalışmasının `veilpdf-deb` artifact'ından) `veilpdf_0.1.0_amd64.deb` dosyasını indirin.
+2. Kurun:
+
+   ```bash
+   sudo apt install ./veilpdf_0.1.0_amd64.deb
+   ```
+
+   veya dosya yöneticisinde çift tıklayıp Pardus Paket Kurucu ile açın.
+
+3. Uygulamayı menüden **VeilPDF** olarak veya terminalden `veilpdf` / `veilpdf Ders.pdf` şeklinde başlatın.
+4. Varsayılan PDF okuyucu yapmak için karşılama ekranındaki **Varsayılan PDF okuyucu yap** düğmesine basın (veya menüyü kullanın). PDF'lere çift tıklayınca VeilPDF açılır.
+
+> Not: `.deb` paketi GitHub Actions içinde **Debian 12 (Bookworm)** konteynerinde derlenir; Pardus 23 ve ETAP 23 de Debian 12 tabanlıdır. Bu sayede ikili dosya Pardus 23 kütüphaneleriyle (glibc 2.36, GTK 4.8, libadwaita 1.2 uyumlu API) derlenir.
+
+## Kullanım
+
+| Eylem | Dokunmatik / fare | Klavye |
+|---|---|---|
+| Kaydırma | Tek parmakla sürükle (ataletli), tekerlek, sağdaki kaydırma çubuğu | Yukarı/Aşağı, PageUp/PageDown, Boşluk |
+| Sayfa değiştir | Küçük resme / içindekiler satırına dokun, üstteki ‹ › veya sayfa numarası | PageDown/PageUp, Boşluk (Shift+Boşluk geri), Sol/Sağ |
+| İlk / son sayfa | Sayfa numarasına yaz | Home / End, Ctrl+Home / Ctrl+End |
+| Yakınlaştır | Üstteki − / +, yüzde menüsü, destekleyen ekranda iki parmak pinch | Ctrl++ / Ctrl+-, Ctrl+0 (genişliğe sığdır), Ctrl+1 (%100) |
+| Yüzde menüsü | Yüzdeye dokun: Genişliğe Sığdır, Sayfaya Sığdır, %50–%800 | — |
+| PDF aç | "Aç" düğmesi, karşılama ekranındaki "PDF Aç", pencereye sürükle-bırak | Ctrl+O |
+| Tam ekran | Sağ üstteki tam ekran düğmesi | F5 / F11, çıkmak için Esc |
+| Kenar çubuğu | Sol üstteki liste düğmesi | — |
+
+Sayfa numarası kutusuna gidilecek sayfa yazılıp **Enter**'a basılır. Sayfa kutusu odaktayken yazılanlar kısayol olarak yorumlanmaz.
+
+## Tasarım ve performans notları
+
+- **İş parçacıkları:** Tüm PDFium çağrıları tek bir arka plan işçisinde çalışır. Ana iş parçacığı yalnızca arayüz, sanal tuval kompozisyonu, önbellekler ve jestleri işler. Sonuçlar ham BGRA tamponlar olarak döner ve `GdkMemoryTexture`'ya sarılır. Belge nesli (`generation`) sayacı, eski belgeye ait geç sonuçların yeni belgeye karışmasını engeller.
+- **İki katmanlı gösterim:** Her sayfa için 900 px genişliğinde temel ön izleme (`Base`) + görünür alan için 512×512 px döşemeler (`Tile`). Döşemeler `FPDF_RenderPageBitmapWithMatrix` ile yalnızca ilgili bölge için çizilir; tam sayfa yüksek çözünürlüklü bitmap hiç ayrılmaz. Böylece 800% zoom'da bile bellek zoom'la patlamaz.
+- **Önbellek bütçeleri:** Temel ön izlemeler 40 MiB, döşemeler 64 MiB LRU bütçesiyle sınırlıdır; ekranda görünenler pinlenir. PDFium'un görsel önbelleği `FPDF_RENDER_LIMITEDIMAGECACHE` ile sınırlanır.
+- **İş önceliği:** Görünür sayfaların temel ön izlemeleri → komşu sayfa temel ön izlemeleri → ekran merkezine yakın döşemeler → küçük resimler. Jest sürerken (sürükleme, pinch, tekerlek yumuşatma) yeni döşeme istenmez; yalnızca temel ön izlemeler istenir. Yeni görünüm geldiğinde bekleyen iş kuyruğu anında değiştirilir.
+- **Dokunmatik:** Özel tuval `GestureDrag` + atalet, `GestureZoom` (pinch) ve `EventControllerScroll` kullanır. Pinch'te dokunulan nokta çapa alınır; zoom sırasında içerik parmakların altında sabit kalır. İki parmak hareketi tek parmak sürüklemeyi iptal eder.
+- **GTK 4.8 / libadwaita 1.2 uyumu:** `gtk4` yalnızca `v4_8`, `libadwaita` yalnızca `v1_2` + `gtk_v4_6` özellikleriyle derlenir; daha yeni API'ler kullanılmaz. Bu nedenle ikili Pardus 23'teki GTK 4.8.3 / libadwaita 1.2.2 ile çalışır.
+
+## Geliştirme
+
+Gereksinimler (Debian 12 / Pardus 23):
+
+```bash
+sudo apt install build-essential pkg-config libgtk-4-dev libadwaita-1-dev \
+  libglib2.0-dev desktop-file-utils appstream xdg-utils shared-mime-info \
+  xvfb fonts-dejavu-core python3 curl
+# Rust >= 1.92 (rustup önerilir)
+```
+
+```bash
+./scripts/fetch-pdfium.sh          # sabitlenmiş PDFium'u vendor/pdfium/ içine indirir (SHA-256 doğrulamalı)
+cargo test --release --locked      # birim + PDFium entegrasyon testleri
+cargo build --release --locked
+./target/release/veilpdf --self-test tests/fixtures/sample.pdf tests/fixtures/heavy.pdf
+xvfb-run -a -s "-screen 0 1366x900x24" env GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
+  ./target/release/veilpdf --gui-smoke tests/fixtures/sample.pdf
+./scripts/build-deb.sh             # target/deb/veilpdf_0.1.0_amd64.deb (dpkg-dev gerekir)
+```
+
+- `--self-test`: başsız render motoru testi; sayfa/döşeme sürelerini ve en büyük döşeme boyutunu raporlar. `heavy.pdf` 3200×2200 gömülü görsel ve yoğun metin içerir.
+- `--gui-smoke`: pencereyi açar, belgeyi yükler ve ~2,2 saniye sonra çıkar.
+- Test fixture'ları `scripts/gen_fixtures.py` ile yeniden üretilebilir (`tests/fixtures/sample.pdf`, `tests/fixtures/heavy.pdf`).
+
+### GitHub Actions
+
+`.github/workflows/ci.yml` her push/PR'de `debian:bookworm` konteynerinde bağımlılıkları kurar, PDFium'u indirir, testleri, başsız GUI testini ve `.deb` paketini üretir; `.deb`'i artifact olarak yükler. `v*` etiketi atıldığında GitHub Release oluşturup `.deb`'i ekler. Yerel makinede podman/konteyner gerekmez.
+
+## Bilinen sınırlar (v0.1)
+
+- Metin seçimi, kopyalama, arama, not çizme, açıklama, form doldurma ve yazdırma yoktur (tasarım gereği kapsam dışı).
+- Parola korumalı PDF'ler için parola girişi yoktur; anlaşılır bir hata bildirimi gösterilir.
+- Yalnızca Linux (X11 / Cinnamon hedefli) içindir; Windows/macOS desteklenmez.
+- Gerçek ETAP 23 donanımında dokunmatik sürücü ve performans testi saha testine bağlıdır.
+
+## Lisans
+
+VeilPDF kaynak kodu **MIT** lisanslıdır (`LICENSE`). Pakete gömülen PDFium ikilisi ve kullanılan üçüncü taraf bileşenler için `THIRD-PARTY-NOTICES.md` ve paket içindeki `/usr/share/doc/veilpdf/` dosyalarına bakın.

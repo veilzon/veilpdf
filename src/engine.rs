@@ -31,9 +31,18 @@ const FPDF_ERR_PASSWORD: u64 = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RenderKey {
-    Base { page: usize },
-    Tile { page: usize, col: u32, row: u32, scale_q: u32 },
-    Thumb { page: usize },
+    Base {
+        page: usize,
+    },
+    Tile {
+        page: usize,
+        col: u32,
+        row: u32,
+        scale_q: u32,
+    },
+    Thumb {
+        page: usize,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -230,7 +239,9 @@ impl Renderer {
         if raw.is_null() {
             let code = unsafe { b.FPDF_GetLastError() } as u64;
             return Err(match code {
-                FPDF_ERR_PASSWORD => "Bu PDF parola korumalı; parola girişi henüz desteklenmiyor.".to_string(),
+                FPDF_ERR_PASSWORD => {
+                    "Bu PDF parola korumalı; parola girişi henüz desteklenmiyor.".to_string()
+                }
                 2 => "Dosya açılamadı (bulunamadı veya izin yok).".to_string(),
                 3 => "Dosya geçerli bir PDF değil veya bozuk.".to_string(),
                 5 => "PDF güvenlik ilkesi nedeniyle açılamıyor.".to_string(),
@@ -286,7 +297,10 @@ impl Renderer {
 
     /// Renders the requested preview, thumbnail or tile.
     pub fn render(&self, job: &RenderJob) -> Result<Rendered, String> {
-        let doc = self.doc.as_ref().ok_or_else(|| "Açık belge yok.".to_string())?;
+        let doc = self
+            .doc
+            .as_ref()
+            .ok_or_else(|| "Açık belge yok.".to_string())?;
         let key = job.key();
 
         match job {
@@ -326,7 +340,14 @@ impl Renderer {
                 let px = page_px_size(info, *scale);
                 let rect = tile_rect(px, *tile_px, *col, *row)
                     .ok_or_else(|| format!("Döşeme aralık dışı: {col},{row}"))?;
-                self.render_region(doc.raw, *page, px, (rect.x, rect.y), (rect.width, rect.height), key)
+                self.render_region(
+                    doc.raw,
+                    *page,
+                    px,
+                    (rect.x, rect.y),
+                    (rect.width, rect.height),
+                    key,
+                )
             }
         }
     }
@@ -334,7 +355,10 @@ impl Renderer {
     /// Renders a whole page at `scale` pixels per point. Used by tests and the
     /// self-test as a reference; the viewer itself never calls this at high zoom.
     pub fn render_full_page(&self, page: usize, scale: f32) -> Result<Rendered, String> {
-        let doc = self.doc.as_ref().ok_or_else(|| "Açık belge yok.".to_string())?;
+        let doc = self
+            .doc
+            .as_ref()
+            .ok_or_else(|| "Açık belge yok.".to_string())?;
         let info = doc
             .meta
             .pages
@@ -351,7 +375,10 @@ impl Renderer {
     }
 
     fn page_px_scale(&self, page: usize, px: (u32, u32)) -> Result<(f32, f32), String> {
-        let doc = self.doc.as_ref().ok_or_else(|| "Açık belge yok.".to_string())?;
+        let doc = self
+            .doc
+            .as_ref()
+            .ok_or_else(|| "Açık belge yok.".to_string())?;
         let info = doc
             .meta
             .pages
@@ -414,13 +441,7 @@ impl Renderer {
                     right: w as f32,
                     bottom: h as f32,
                 };
-                b.FPDF_RenderPageBitmapWithMatrix(
-                    bitmap,
-                    page,
-                    &matrix,
-                    &clip,
-                    RENDER_FLAGS,
-                );
+                b.FPDF_RenderPageBitmapWithMatrix(bitmap, page, &matrix, &clip, RENDER_FLAGS);
                 b.FPDFBitmap_Destroy(bitmap);
             }
             Ok(())
@@ -450,7 +471,12 @@ fn get_meta_text(b: &dyn PdfiumLibraryBindings, doc: FPDF_DOCUMENT, tag: &str) -
             return None;
         }
         let mut buf = vec![0u8; needed];
-        let written = b.FPDF_GetMetaText(doc, tag, buf.as_mut_ptr() as *mut std::ffi::c_void, needed as u64) as usize;
+        let written = b.FPDF_GetMetaText(
+            doc,
+            tag,
+            buf.as_mut_ptr() as *mut std::ffi::c_void,
+            needed as u64,
+        ) as usize;
         if written == 0 {
             return None;
         }
@@ -464,7 +490,11 @@ fn get_meta_text(b: &dyn PdfiumLibraryBindings, doc: FPDF_DOCUMENT, tag: &str) -
     }
 }
 
-fn collect_outline(b: &dyn PdfiumLibraryBindings, doc: FPDF_DOCUMENT, page_count: usize) -> Vec<OutlineEntry> {
+fn collect_outline(
+    b: &dyn PdfiumLibraryBindings,
+    doc: FPDF_DOCUMENT,
+    page_count: usize,
+) -> Vec<OutlineEntry> {
     let mut out = Vec::new();
     const MAX_DEPTH: u32 = 12;
     const MAX_ENTRIES: usize = 4000;
@@ -520,7 +550,9 @@ fn collect_outline(b: &dyn PdfiumLibraryBindings, doc: FPDF_DOCUMENT, page_count
             return String::new();
         }
         let mut buf = vec![0u8; needed];
-        let written = b.FPDFBookmark_GetTitle(bm, buf.as_mut_ptr() as *mut std::ffi::c_void, needed as u64) as usize;
+        let written =
+            b.FPDFBookmark_GetTitle(bm, buf.as_mut_ptr() as *mut std::ffi::c_void, needed as u64)
+                as usize;
         if written == 0 {
             return String::new();
         }
@@ -684,7 +716,10 @@ fn handle_command(
 ) -> ControlFlow {
     match cmd {
         Command::Shutdown => ControlFlow::Stop,
-        Command::Open { generation: gen, path } => {
+        Command::Open {
+            generation: gen,
+            path,
+        } => {
             *generation = gen;
             *current_doc = false;
             pending.clear();
@@ -706,7 +741,10 @@ fn handle_command(
             match r.open(&path) {
                 Ok(meta) => {
                     *current_doc = true;
-                    let _ = events.send_blocking(Event::Opened { generation: gen, meta });
+                    let _ = events.send_blocking(Event::Opened {
+                        generation: gen,
+                        meta,
+                    });
                 }
                 Err(message) => {
                     let _ = events.send_blocking(Event::Failed {
@@ -717,7 +755,10 @@ fn handle_command(
             }
             ControlFlow::Continue
         }
-        Command::SetJobs { generation: gen, jobs } => {
+        Command::SetJobs {
+            generation: gen,
+            jobs,
+        } => {
             if gen == *generation && *current_doc {
                 pending.clear();
                 pending.extend(jobs);

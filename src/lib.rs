@@ -1,6 +1,12 @@
 //! VeilPDF — fast, touch-friendly PDF reader built with Rust, PDFium and libadwaita.
 
+pub mod app;
 pub mod cache;
+pub mod canvas;
+pub mod default_reader;
 pub mod engine;
 pub mod model;
+pub mod recent;
+pub mod sidebar;
 pub mod tiles;
+pub mod viewer;

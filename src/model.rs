@@ -11,8 +11,7 @@ pub const BOTTOM_MARGIN: f32 = 24.0;
 
 /// Zoom steps matching Okular-style discrete zooming (1.0 == 100%).
 pub const ZOOM_STEPS: &[f32] = &[
-    0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0,
-    10.0,
+    0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -92,33 +91,30 @@ pub fn clamp_zoom(zoom: f32) -> f32 {
     }
 }
 
-pub fn compute_fit_zoom(
-    mode: ZoomMode,
-    pages: &[PageInfo],
-    current_page: usize,
-    view_w: f32,
-    view_h: f32,
-) -> f32 {
-    let fallback = 1.0;
-    let Some(page) = pages
-        .get(current_page)
-        .or_else(|| pages.first())
-        .map(|p| p.sanitized())
-    else {
+pub fn compute_fit_zoom(mode: ZoomMode, pages: &[PageInfo], view_w: f32, view_h: f32) -> f32 {
+    if pages.is_empty() {
         return match mode {
             ZoomMode::Custom(z) => clamp_zoom(z),
-            _ => fallback,
+            _ => 1.0,
         };
-    };
+    }
+
+    // Fit modes use the largest page in the document so the zoom level stays
+    // stable while scrolling through mixed portrait/landscape pages.
+    let mut max_w = 1.0f32;
+    let mut max_h = 1.0f32;
+    for raw in pages {
+        let page = raw.sanitized();
+        max_w = max_w.max(page.width_pt * PT_TO_PX);
+        max_h = max_h.max(page.height_pt * PT_TO_PX);
+    }
 
     let avail_w = (view_w - 2.0 * SIDE_MARGIN).max(1.0);
     let avail_h = (view_h - TOP_MARGIN - BOTTOM_MARGIN).max(1.0);
-    let pw = page.width_pt * PT_TO_PX;
-    let ph = page.height_pt * PT_TO_PX;
 
     match mode {
-        ZoomMode::FitWidth => clamp_zoom(avail_w / pw),
-        ZoomMode::FitPage => clamp_zoom((avail_w / pw).min(avail_h / ph)),
+        ZoomMode::FitWidth => clamp_zoom(avail_w / max_w),
+        ZoomMode::FitPage => clamp_zoom((avail_w / max_w).min(avail_h / max_h)),
         ZoomMode::Custom(z) => clamp_zoom(z),
     }
 }
@@ -195,7 +191,13 @@ pub fn max_scroll(layout: &Layout, view_w: f32, view_h: f32) -> (f32, f32) {
     )
 }
 
-pub fn clamp_scroll(scroll_x: f32, scroll_y: f32, layout: &Layout, view_w: f32, view_h: f32) -> (f32, f32) {
+pub fn clamp_scroll(
+    scroll_x: f32,
+    scroll_y: f32,
+    layout: &Layout,
+    view_w: f32,
+    view_h: f32,
+) -> (f32, f32) {
     let (mx, my) = max_scroll(layout, view_w, view_h);
     (scroll_x.clamp(0.0, mx), scroll_y.clamp(0.0, my))
 }
@@ -232,6 +234,70 @@ pub fn zoom_percent(zoom: f32) -> u32 {
     (zoom * 100.0).round().max(1.0) as u32
 }
 
+/// A point inside a specific page, used to keep the content under the fingers
+/// (or under the viewport center) fixed while zooming.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ZoomAnchor {
+    pub page: usize,
+    pub fx: f32,
+    pub fy: f32,
+}
+
+/// Captures the page-local point at `(content_x, content_y)`. If that point is
+/// in a gap or margin, falls back to the center of the page at the viewport
+/// center so zooming never jumps to an unrelated page.
+pub fn capture_anchor(
+    layout: &Layout,
+    content_x: f32,
+    content_y: f32,
+    _view_w: f32,
+    viewport_h: f32,
+    scroll_y: f32,
+) -> Option<ZoomAnchor> {
+    if layout.pages.is_empty() {
+        return None;
+    }
+    if let Some(p) = layout.pages.iter().find(|p| {
+        content_x >= p.x
+            && content_x <= p.x + p.width
+            && content_y >= p.y
+            && content_y <= p.y + p.height
+    }) {
+        return Some(ZoomAnchor {
+            page: p.page,
+            fx: ((content_x - p.x) / p.width.max(1.0)).clamp(0.0, 1.0),
+            fy: ((content_y - p.y) / p.height.max(1.0)).clamp(0.0, 1.0),
+        });
+    }
+    let page = page_at_viewport_center(layout, scroll_y, viewport_h);
+    let p = layout.pages.get(page)?;
+    let cx = content_x.clamp(p.x, p.x + p.width);
+    let cy = content_y.clamp(p.y, p.y + p.height);
+    Some(ZoomAnchor {
+        page,
+        fx: ((cx - p.x) / p.width.max(1.0)).clamp(0.0, 1.0),
+        fy: ((cy - p.y) / p.height.max(1.0)).clamp(0.0, 1.0),
+    })
+}
+
+/// Returns the scroll offset that places the anchored content point at
+/// `(focal_x, focal_y)` in the new layout, clamped to the document bounds.
+pub fn restore_scroll(
+    new_layout: &Layout,
+    anchor: ZoomAnchor,
+    focal_x: f32,
+    focal_y: f32,
+    view_w: f32,
+    view_h: f32,
+) -> (f32, f32) {
+    let Some(p) = new_layout.pages.get(anchor.page) else {
+        return (0.0, 0.0);
+    };
+    let cx = p.x + anchor.fx * p.width;
+    let cy = p.y + anchor.fy * p.height;
+    clamp_scroll(cx - focal_x, cy - focal_y, new_layout, view_w, view_h)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,8 +321,17 @@ mod tests {
 
     #[test]
     fn fit_width_fills_viewport_minus_margins() {
-        let ps = pages();
-        let zoom = compute_fit_zoom(ZoomMode::FitWidth, &ps, 0, 1000.0, 700.0);
+        let ps = vec![
+            PageInfo {
+                width_pt: 595.0,
+                height_pt: 842.0,
+            },
+            PageInfo {
+                width_pt: 595.0,
+                height_pt: 842.0,
+            },
+        ];
+        let zoom = compute_fit_zoom(ZoomMode::FitWidth, &ps, 1000.0, 700.0);
         let expected = (1000.0 - 2.0 * SIDE_MARGIN) / (595.0 * PT_TO_PX);
         assert!((zoom - expected).abs() < 1e-5);
         let layout = build_layout(&ps, zoom, 1000.0, 700.0);
@@ -265,36 +340,60 @@ mod tests {
     }
 
     #[test]
+    fn fit_modes_use_the_widest_and_tallest_pages() {
+        let ps = pages(); // includes a 842x595 landscape page
+        let zoom = compute_fit_zoom(ZoomMode::FitWidth, &ps, 1000.0, 700.0);
+        let expected = (1000.0 - 2.0 * SIDE_MARGIN) / (842.0 * PT_TO_PX);
+        assert!((zoom - expected).abs() < 1e-5);
+        // Every page fits within the horizontal margins, including the landscape one.
+        let layout = build_layout(&ps, zoom, 1000.0, 700.0);
+        for p in &layout.pages {
+            assert!(p.x >= SIDE_MARGIN - 0.01 && p.x + p.width <= 1000.0 - SIDE_MARGIN + 0.01);
+        }
+        // Fit page fits the tallest (842pt) and widest (842pt) combination.
+        let fitp = compute_fit_zoom(ZoomMode::FitPage, &ps, 1000.0, 700.0);
+        assert!(595.0 * PT_TO_PX * fitp <= 1000.0 - 2.0 * SIDE_MARGIN + 0.01);
+        assert!(842.0 * PT_TO_PX * fitp <= 700.0 - TOP_MARGIN - BOTTOM_MARGIN + 0.01);
+    }
+
+    #[test]
     fn fit_page_fits_both_axes() {
         let ps = pages();
         let (vw, vh) = (1000.0, 700.0);
-        let zoom = compute_fit_zoom(ZoomMode::FitPage, &ps, 0, vw, vh);
-        let p = ps[0];
-        assert!(p.width_at(zoom) <= vw - 2.0 * SIDE_MARGIN + 0.01);
-        assert!(p.height_at(zoom) <= vh - TOP_MARGIN - BOTTOM_MARGIN + 0.01);
-        // Portrait in a landscape viewport is height-limited.
-        let expected = (vh - TOP_MARGIN - BOTTOM_MARGIN) / (p.height_pt * PT_TO_PX);
+        let zoom = compute_fit_zoom(ZoomMode::FitPage, &ps, vw, vh);
+        for p in &ps {
+            assert!(p.width_at(zoom) <= vw - 2.0 * SIDE_MARGIN + 0.01);
+            assert!(p.height_at(zoom) <= vh - TOP_MARGIN - BOTTOM_MARGIN + 0.01);
+        }
+        // Tallest page (842pt) is height-limited in a landscape viewport.
+        let expected = (vh - TOP_MARGIN - BOTTOM_MARGIN) / (842.0 * PT_TO_PX);
         assert!((zoom - expected).abs() < 1e-5);
     }
 
     #[test]
-    fn fit_zoom_is_clamped_and_respects_current_page() {
-        let ps = pages();
-        // Landscape page on page 1 in a narrow viewport: based on that page's width.
-        let zoom = compute_fit_zoom(ZoomMode::FitWidth, &ps, 1, 800.0, 600.0);
-        let expected = (800.0 - 32.0) / (842.0 * PT_TO_PX);
-        assert!((zoom - expected).abs() < 1e-5);
+    fn fit_zoom_is_clamped_for_narrow_viewports_and_custom_modes() {
+        let ps = vec![PageInfo {
+            width_pt: 3000.0,
+            height_pt: 4000.0,
+        }];
         assert_eq!(
-            compute_fit_zoom(ZoomMode::Custom(99.0), &ps, 0, 800.0, 600.0),
+            compute_fit_zoom(ZoomMode::FitWidth, &ps, 800.0, 600.0),
+            MIN_ZOOM
+        );
+        assert_eq!(
+            compute_fit_zoom(ZoomMode::Custom(99.0), &ps, 800.0, 600.0),
             MAX_ZOOM
         );
         assert_eq!(
-            compute_fit_zoom(ZoomMode::Custom(0.001), &ps, 0, 800.0, 600.0),
+            compute_fit_zoom(ZoomMode::Custom(0.001), &ps, 800.0, 600.0),
             MIN_ZOOM
         );
         // No pages: custom zoom still works, fit falls back to 100%.
-        assert_eq!(compute_fit_zoom(ZoomMode::FitWidth, &[], 0, 800.0, 600.0), 1.0);
-        assert_eq!(compute_fit_zoom(ZoomMode::Custom(2.0), &[], 0, 800.0, 600.0), 2.0);
+        assert_eq!(compute_fit_zoom(ZoomMode::FitWidth, &[], 800.0, 600.0), 1.0);
+        assert_eq!(
+            compute_fit_zoom(ZoomMode::Custom(2.0), &[], 800.0, 600.0),
+            2.0
+        );
     }
 
     #[test]
@@ -309,8 +408,13 @@ mod tests {
         // Portrait pages are centered horizontally.
         let p0 = layout.pages[0];
         assert!((p0.x - (1200.0 - p0.width) * 0.5).abs() < 0.01);
-        let expected_h =
-            TOP_MARGIN + p0.height + PAGE_GAP + layout.pages[1].height + PAGE_GAP + layout.pages[2].height + BOTTOM_MARGIN;
+        let expected_h = TOP_MARGIN
+            + p0.height
+            + PAGE_GAP
+            + layout.pages[1].height
+            + PAGE_GAP
+            + layout.pages[2].height
+            + BOTTOM_MARGIN;
         assert!((layout.content_height - expected_h).abs() < 0.01);
         assert!(layout.content_width >= 1200.0);
     }
@@ -375,5 +479,63 @@ mod tests {
         assert_eq!(next_zoom_out(1.09), 1.0);
         assert_eq!(next_zoom_out(0.25), 0.25);
         assert_eq!(zoom_percent(1.094), 109);
+    }
+
+    #[test]
+    fn zoom_anchor_keeps_page_point_under_focal_point() {
+        let ps = pages();
+        let (vw, vh) = (1000.0, 800.0);
+        let old = build_layout(&ps, 1.0, vw, vh);
+        let scroll_y = old.pages[1].y - 20.0;
+        let focal = (560.0, 250.0);
+        let content = (focal.0, scroll_y + focal.1);
+        let anchor = capture_anchor(&old, content.0, content.1, vw, vh, scroll_y).unwrap();
+        assert_eq!(anchor.page, 1);
+
+        let new_zoom = 2.0;
+        let new_layout = build_layout(&ps, new_zoom, vw, vh);
+        let (sx, sy) = restore_scroll(&new_layout, anchor, focal.0, focal.1, vw, vh);
+        // The same page-local point must now sit under the focal point.
+        let p = new_layout.pages[anchor.page];
+        let restored_x = p.x + anchor.fx * p.width - sx;
+        let restored_y = p.y + anchor.fy * p.height - sy;
+        assert!(
+            (restored_x - focal.0).abs() < 0.01,
+            "{restored_x} vs {}",
+            focal.0
+        );
+        assert!(
+            (restored_y - focal.1).abs() < 0.01,
+            "{restored_y} vs {}",
+            focal.1
+        );
+        // And it must have stayed on the same page (not jumped to the top).
+        assert!(sx.is_finite() && sy > 0.0);
+    }
+
+    #[test]
+    fn anchor_in_gap_falls_back_to_visible_page_center() {
+        let ps = pages();
+        let layout = build_layout(&ps, 1.0, 1000.0, 800.0);
+        // Viewport center lies on page 1; the anchor point itself is in a gap.
+        let scroll_y = layout.pages[1].y - 300.0;
+        let gap_y = layout.pages[0].y + layout.pages[0].height + PAGE_GAP * 0.5;
+        let anchor = capture_anchor(&layout, 500.0, gap_y, 1000.0, 800.0, scroll_y).unwrap();
+        assert_eq!(anchor.page, 1);
+        assert!(anchor.fx > 0.0 && anchor.fx < 1.0);
+    }
+
+    #[test]
+    fn restore_scroll_clamps_at_document_edges() {
+        let ps = pages();
+        let new_layout = build_layout(&ps, 1.0, 1000.0, 800.0);
+        let anchor = ZoomAnchor {
+            page: 0,
+            fx: 0.5,
+            fy: 0.1,
+        };
+        let (x, y) = restore_scroll(&new_layout, anchor, 0.0, 5000.0, 1000.0, 800.0);
+        assert_eq!(y, 0.0);
+        assert!(x >= 0.0);
     }
 }

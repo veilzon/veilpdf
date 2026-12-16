@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build, test and package (Debian 12 / Pardus 23 base)
+    runs-on: ubuntu-24.04
+    container: debian:bookworm
+    env:
+      DEBIAN_FRONTEND: noninteractive
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl pkg-config git file binutils \
+            libgtk-4-dev libadwaita-1-dev libglib2.0-dev \
+            desktop-file-utils appstream xdg-utils shared-mime-info \
+            xvfb dbus-x11 fonts-dejavu-core python3
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: debian-bookworm-veilpdf
+
+      - name: Fetch pinned PDFium
+        run: ./scripts/fetch-pdfium.sh
+
+      - name: Validate desktop entry and AppStream metadata
+        run: |
+          desktop-file-validate data/io.github.veilzon.VeilPdf.desktop
+          # appstreamcli --no-net checks local metadata and downloads nothing.
+          appstreamcli validate --no-net --explain data/io.github.veilzon.VeilPdf.metainfo.xml || true
+
+      - name: Unit and integration tests
+        run: cargo test --release --locked -- --nocapture
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Engine self-test and timing report
+        run: |
+          ldd target/release/veilpdf | tee target/release/ldd.txt
+          ./target/release/veilpdf --self-test tests/fixtures/sample.pdf tests/fixtures/heavy.pdf | tee target/self-test.txt
+
+      - name: Headless GUI smoke test
+        run: |
+          timeout 30s xvfb-run -a -s "-screen 0 1366x900x24" \
+            env GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none NO_AT_BRIDGE=1 \
+            ./target/release/veilpdf --gui-smoke tests/fixtures/sample.pdf
+
+      - name: Build Debian package
+        run: ./scripts/build-deb.sh | tee target/build-deb.txt
+
+      - name: Verify package contents
+        run: |
+          deb=$(ls target/deb/veilpdf_*_amd64.deb | head -1)
+          dpkg-deb -c "$deb" | tee target/deb-contents.txt
+          dpkg-deb -I "$deb"
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: veilpdf-deb
+          path: target/deb/veilpdf_*_amd64.deb
+          if-no-files-found: error
+
+      - name: Upload CI logs and timing report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: veilpdf-ci-logs
+          path: |
+            target/self-test.txt
+            target/build-deb.txt
+            target/deb-contents.txt
+            target/release/ldd.txt
+          if-no-files-found: ignore
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: target/deb/veilpdf_*_amd64.deb
+          generate_release_notes: true

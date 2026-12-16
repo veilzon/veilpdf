@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=VeilPDF
+GenericName=PDF Reader
+GenericName[tr]=PDF Okuyucu
+Comment=Fast, touch-friendly PDF reader for smartboards
+Comment[tr]=Akıllı tahtalar için hızlı ve dokunmatik dostu PDF okuyucu
+Exec=veilpdf %U
+Icon=io.github.veilzon.VeilPdf
+Terminal=false
+Categories=Office;Viewer;
+MimeType=application/pdf;application/x-pdf;
+StartupNotify=true
+StartupWMClass=io.github.veilzon.VeilPdf
+Keywords=PDF;reader;viewer;okuyucu;

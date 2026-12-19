@@ -592,7 +592,7 @@ fn present_window(app: &adw::Application, state: &Rc<AppState>, start_in_viewer:
         let slot = slot.clone();
         let win_weak = window.downgrade();
         page_entry.connect_activate(move |entry| {
-            let parsed = entry.text().trim().parse::<usize>().ok();
+            let parsed = entry.text().trim().parse::<i64>().ok();
             if let Some(v) = viewer_upgrade(&slot) {
                 if let Some(n) = parsed {
                     v.go_to_page_number(n);

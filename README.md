@@ -14,6 +14,7 @@ Okular'daki sürekli aşağı kaydırma düzenini ve alışkanlıklarını temel
 
 - **Okular tarzı sürekli kaydırma:** Sayfalar alt alta, gri zemin üzerinde; varsayılan zoom "Genişliğe Sığdır". Sayfaların büyük çoğunluğu tek genişlikteyse bu genişlik esas alınır (tek tük geniş kapak/spread sayfaları yatay kaydırılır); belirgin bir baskın boyut yoksa en geniş sayfaya göre sığdırılır. Sayfalar cihaz pikseli gridine hizalanarak çizilir, böylece kesirli kaydırma/zoom koordinatları metni bulanıklaştırmaz.
 - **Okular tarzı yerleşim:** Üstte tek araç çubuğu (Aç, kenar çubuğu, sayfa numarası, zoom −/yüzde/+ , tam ekran, menü), solda **Sayfalar** (küçük resimler) ve **İçindekiler** (PDF yer imleri) sekmeleri, altta ince durum çubuğu.
+- **Kitap sayfasıyla git:** Ders kitaplarının PDF'sinde basılı sayfa numarası PDF sayfa numarasından farklıdır (kapak/içindekiler sayfaları yüzünden). VeilPDF açılışta sayfaların üst/alt kenarındaki basılı numaraları PDFium metin katmanından otomatik algılar ve belge genelindeki kaymayı (ör. kitap 14 = PDF 15) hesaplar. Sayfa kutusuna artık kitap sayfası yazılır; durum çubuğunda `Kitap 14 · PDF 15 / 193` birlikte görünür, küçük resim etiketleri de kitap sayfasını gösterir. Numarasız ön sayfalarda kutu boş (`–`) kalır; metin katmanı olmayan taranmış belgelerde PDF numaralandırması kullanılmaya devam eder.
 - **Dokunmatik öncelikli:** Tek parmakla sürükleyip **ataletle** kaydırma (dokunmatiği fare gibi bildiren eski ETAP sürücülerinde de çalışır), ETAP 23 X11 dahil iki parmak pinch zoom, büyük dokunma hedefleri, fare tekerleği ve klavye desteği.
 - **Yüksek kalite, donmayan zoom:** Sayfalar **döşemeli (tile) vektör render** ile çizilir. 400%–800% zoom'da tüm sayfa dev bir bitmap'e dönüştürülmez; yalnızca ekranda görünen 512×512 px'lik döşemeler PDFium tarafından vektör olarak yeniden çizilir. Metinler her zoom seviyesinde keskindir; büyük gömülü görsellerde bellek sınırlı kalır.
 - **Anında his:** Her sayfa için 900 px genişliğinde ön izleme arkada hazırlanır; kaydırma sırasında bu katman anında hareket eder, net döşemeler hareket durunca merkeze yakınlık sırasına göre gelir. Arayüz iş parçacığı hiçbir zaman PDF render beklemez.
@@ -32,11 +33,11 @@ Okular'daki sürekli aşağı kaydırma düzenini ve alışkanlıklarını temel
 
 ## Kurulum (Pardus 23 / ETAP 23)
 
-1. [Releases](https://github.com/veilzon/veilpdf/releases) sayfasından (veya Actions çalışmasının `veilpdf-deb` artifact'ından) `veilpdf_0.1.5_amd64.deb` dosyasını indirin.
+1. [Releases](https://github.com/veilzon/veilpdf/releases) sayfasından (veya Actions çalışmasının `veilpdf-deb` artifact'ından) `veilpdf_0.1.6_amd64.deb` dosyasını indirin.
 2. Kurun:
 
    ```bash
-   sudo apt install ./veilpdf_0.1.5_amd64.deb
+   sudo apt install ./veilpdf_0.1.6_amd64.deb
    ```
 
    veya dosya yöneticisinde çift tıklayıp Pardus Paket Kurucu ile açın.
@@ -60,7 +61,7 @@ Okular'daki sürekli aşağı kaydırma düzenini ve alışkanlıklarını temel
 | Kenar çubuğu | Sol üstteki liste düğmesi | — |
 | Bağlantı / QR aç | Sayfadaki bağlantıya veya QR koduna tıkla/dokun (sürükleme kaydırır) | — |
 
-Sayfa numarası kutusuna gidilecek sayfa yazılıp **Enter**'a basılır. Sayfa kutusu odaktayken yazılanlar kısayol olarak yorumlanmaz.
+Sayfa numarası kutusuna gidilecek sayfa yazılıp **Enter**'a basılır. Belgede basılı kitap sayfası eşlemesi algılandıysa kutu kitap sayfasını kabul eder ve gösterir (ör. `14` yazınca PDF 15. sayfa açılır); durum çubuğu hem kitap hem PDF numarasını verir. Sayfa kutusu odaktayken yazılanlar kısayol olarak yorumlanmaz.
 
 ## Tasarım ve performans notları
 
@@ -71,6 +72,7 @@ Sayfa numarası kutusuna gidilecek sayfa yazılıp **Enter**'a basılır. Sayfa 
 - **Dokunmatik:** Özel tuval `GestureDrag` + atalet, `GestureZoom` (pinch), `GestureClick` ve `EventControllerScroll` kullanır. `GestureClick`, `GestureDrag` ile gruplanır; yalnızca sabit dokunma/tıklama bağlantı/QR açar, sürükleme kaydırır. ETAP 23'teki GTK 4.8 X11 dokunmatik hatası için `EventControllerLegacy` ham `GDK_TOUCH_*` olaylarından iki parmak pinch yedeği üretir; touchpad ve düzeltilmiş GTK sürümlerinde `GestureZoom` kullanılmaya devam eder. Pinch'te parmakların orta noktası çapa alınır; zoom sırasında içerik parmakların altında sabit kalır. İki parmak hareketi tek parmak sürüklemeyi iptal eder.
 - **Okuma konumu kalıcılığı:** Konum 600 ms debounce ile ve pencere kapanırken diske yazılır; dosya değiştirmeden atomik olarak güncellenir. Kayıt yoksa belge eski davranışla sayfa 1 / Genişliğe Sığdır açılır.
 - **Bağlantı ve QR işleme:** Açılışta her sayfanın URI link açıklamaları PDFium'dan çıkarılır (dahili sayfa atlama linkleri kapsam dışı). Bağlantı dikdörtgeni tutmayan dokunuşlarda işçi, dokunulan noktanın çevresinde ±160 pt'lik bir bölgeyi 2,5 px/pt ile render edip `rqrr` ile QR arar; yalnızca dokunulan nokta çözülen QR dörtgeninin içindeyse açar. Çözülen QR'lar sayfa başına bellekte önbelleklenir; yalnızca `http`, `https`, `mailto` şemaları kabul edilir.
+- **Kitap sayfası algılama:** Açılışta belgeden eşit aralıklı en fazla 16 sayfa (daha azsa tümü) örneklenir; yalnızca üst/alt %15'lik kenar bandındaki glif kutuları PDFium'dan okunur. Aday, satırda yalnızca 1–4 haneli sıfırdan farklı bir sayı ve isteğe bağlı tirelerden oluşan izole bir parça olmalıdır; alt kenar üst kenara yeğdir. Sayfa başına `basılı − PDF` farkları oylanır; en az 3 sayfa ve etiketli sayfaların 3/5 çoğunluğu aynı sıfırdan farklı farkı destekliyorsa eşleme kullanılır. Saf mantık ayrı `src/book_pages.rs` modülündedir; PDFium işçisi yalnızca kenar gliflerini toplar.
 - **GTK 4.8 / libadwaita 1.2 uyumu:** `gtk4` yalnızca `v4_8`, `libadwaita` yalnızca `v1_2` + `gtk_v4_6` özellikleriyle derlenir; daha yeni API'ler kullanılmaz. Bu nedenle ikili Pardus 23'teki GTK 4.8.3 / libadwaita 1.2.2 ile çalışır.
 
 ## Geliştirme
@@ -88,17 +90,17 @@ sudo apt install build-essential pkg-config libgtk-4-dev libadwaita-1-dev \
 ./scripts/fetch-pdfium.sh          # sabitlenmiş PDFium'u vendor/pdfium/ içine indirir (SHA-256 doğrulamalı)
 cargo test --release --locked      # birim + PDFium entegrasyon testleri
 cargo build --release --locked
-./target/release/veilpdf --self-test tests/fixtures/sample.pdf tests/fixtures/heavy.pdf
+./target/release/veilpdf --self-test tests/fixtures/sample.pdf tests/fixtures/heavy.pdf tests/fixtures/book_pages.pdf
 xvfb-run -a -s "-screen 0 1366x900x24" env GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
   ./target/release/veilpdf --gui-smoke tests/fixtures/sample.pdf
-./scripts/build-deb.sh             # target/deb/veilpdf_0.1.5_amd64.deb (dpkg-dev gerekir)
+./scripts/build-deb.sh             # target/deb/veilpdf_0.1.6_amd64.deb (dpkg-dev gerekir)
 ```
 
-- `--self-test`: başsız render motoru testi; sayfa/döşeme sürelerini ve en büyük döşeme boyutunu raporlar. `heavy.pdf` 3200×2200 gömülü görsel ve yoğun metin içerir.
+- `--self-test`: başsız render motoru testi; açılış süresini, sayfa/döşeme sürelerini, en büyük döşeme boyutunu ve algılanan kitap sayfası eşlemesini raporlar. `heavy.pdf` 3200×2200 gömülü görsel ve yoğun metin içerir; `book_pages.pdf` 3 numarasız ön sayfa + basılı 1–4 sayfalarıyla kayma algılamayı sınar.
 - `--gui-smoke`: pencereyi açar, belgeyi yükler ve ~2,2 saniye sonra çıkar.
 - `scripts/ci-screenshot.sh`: Xvfb + Openbox altında başlık çubuğunun istemci tarafında (CSD) çizildiğini `_MOTIF_WM_HINTS` / `_NET_FRAME_EXTENTS` ile, kullanıcı ikon senkronunu da `cmp` ile doğrular ve `target/screenshots/viewer.png` + `welcome.png` ekran görüntülerini üretir; CI bunları `veilpdf-screenshots` artifact'ı olarak yükler.
 - Otomatik güncelleme `ureq` (rustls) ile GitHub `/releases/latest` yönlendirmesini HEAD isteğiyle denetler; indirme sonrası `.deb` arşiv başlığını doğrular ve kurulumu `pkexec /usr/bin/env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y --no-install-recommends <paket>` ile yapar.
-- Test fixture'ları `scripts/gen_fixtures.py` ile yeniden üretilebilir (`tests/fixtures/sample.pdf`, `tests/fixtures/heavy.pdf`, `tests/fixtures/links_qr.pdf`). `links_qr.pdf` URI linkleri, reddedilmesi gereken `javascript:`/dahili linkleri ve açıklamasız bir QR kodu içerir.
+- Test fixture'ları `scripts/gen_fixtures.py` ile yeniden üretilebilir (`tests/fixtures/sample.pdf`, `tests/fixtures/heavy.pdf`, `tests/fixtures/links_qr.pdf`, `tests/fixtures/book_pages.pdf`). `links_qr.pdf` URI linkleri, reddedilmesi gereken `javascript:`/dahili linkleri ve açıklamasız bir QR kodu içerir; `book_pages.pdf` 3 numarasız ön sayfadan sonra alt kenarda basılı 1–4 numaralarını taşır (PDF − 3).
 
 ### GitHub Actions
 

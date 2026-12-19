@@ -354,6 +354,48 @@ def build_links_qr():
     return b.build(catalog)
 
 
+def build_book_pages():
+    """Textbook-like fixture: 3 unnumbered front pages, then footer numbers
+    1..4 on PDF pages 4..7 (constant printed-page offset -3)."""
+    b = PdfBuilder()
+    catalog = b.reserve()
+    pages = b.reserve()
+    font = b.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+
+    contents = []
+    for idx in range(7):
+        if idx < 3:
+            ops = (
+                text_ops(60, 720, 26, f"On sayfa {idx + 1}")
+                + text_ops(60, 680, 12, "Basili sayfa numarasi yok.")
+                + text_ops(280, 420, 10, "2024")
+            )
+        else:
+            printed = idx - 2  # PDF pages 4..7 -> printed 1..4
+            ops = (
+                text_ops(40, 790, 9, "1. Tema / ENERJI")
+                + text_ops(60, 650, 24, f"Bolum {printed}")
+                + text_ops(60, 600, 12, "Bu sayfanin altinda basili sayfa numarasi var.")
+                + text_ops(292, 24, 10, str(printed))
+            )
+        cid = b.add(b"")
+        b.stream(cid, "", ops.encode("latin-1"))
+        contents.append(cid)
+
+    page_ids = []
+    for cid in contents:
+        pid = b.add(
+            f"<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 {A4_W:.0f} {A4_H:.0f}] "
+            f"/Resources << /Font << /F1 {font} 0 R >> >> /Contents {cid} 0 R >>"
+        )
+        page_ids.append(pid)
+
+    kids = " ".join(f"{pid} 0 R" for pid in page_ids)
+    b.put(pages, f"<< /Type /Pages /Kids [{kids}] /Count {len(page_ids)} >>")
+    b.put(catalog, f"<< /Type /Catalog /Pages {pages} 0 R >>")
+    return b.build(catalog)
+
+
 def main():
     out_dir = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "..", "tests", "fixtures"
@@ -368,9 +410,13 @@ def main():
     links_qr = build_links_qr()
     with open(os.path.join(out_dir, "links_qr.pdf"), "wb") as f:
         f.write(links_qr)
-    print(f"sample.pdf:   {len(sample)} bytes")
-    print(f"heavy.pdf:    {len(heavy)} bytes")
-    print(f"links_qr.pdf: {len(links_qr)} bytes")
+    book_pages = build_book_pages()
+    with open(os.path.join(out_dir, "book_pages.pdf"), "wb") as f:
+        f.write(book_pages)
+    print(f"sample.pdf:     {len(sample)} bytes")
+    print(f"heavy.pdf:      {len(heavy)} bytes")
+    print(f"links_qr.pdf:   {len(links_qr)} bytes")
+    print(f"book_pages.pdf: {len(book_pages)} bytes")
 
 
 if __name__ == "__main__":

@@ -6,11 +6,28 @@ use std::rc::{Rc, Weak};
 use gtk::prelude::*;
 use gtk::{glib, pango};
 
+use crate::book_pages::BookMap;
 use crate::model::DocumentMeta;
 use crate::viewer::Viewer;
 
 const THUMB_ROW_HEIGHT: i32 = 214;
 const MAX_THUMB_ROWS: usize = 2000;
+
+/// Label under a thumbnail: the printed book page number when the document has
+/// a book map, or the 1-based PDF page number otherwise.
+fn thumbnail_label(page0: usize, book_map: Option<BookMap>) -> String {
+    match book_map {
+        Some(map) => {
+            let book = map.book_page_for_pdf(page0);
+            if book > 0 {
+                book.to_string()
+            } else {
+                "–".to_string()
+            }
+        }
+        None => (page0 + 1).to_string(),
+    }
+}
 
 struct ThumbRow {
     row: gtk::ListBoxRow,
@@ -205,7 +222,7 @@ impl SidebarUi {
             picture.set_vexpand(true);
             frame.append(&picture);
 
-            let label = gtk::Label::new(Some(&format!("{}", i + 1)));
+            let label = gtk::Label::new(Some(&thumbnail_label(i, meta.book_map)));
             label.add_css_class("veilpdf-thumb-label");
             label.set_halign(gtk::Align::Center);
 
@@ -325,3 +342,19 @@ impl SidebarUi {
 // Keep glib imported for future signal use without warnings in minimal builds.
 #[allow(dead_code)]
 fn _unused(_: glib::ExitCode) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thumbnail_labels_follow_book_map_when_present() {
+        assert_eq!(thumbnail_label(0, None), "1");
+        assert_eq!(thumbnail_label(6, None), "7");
+        let map = BookMap::new(-3);
+        assert_eq!(thumbnail_label(0, Some(map)), "–");
+        assert_eq!(thumbnail_label(2, Some(map)), "–");
+        assert_eq!(thumbnail_label(3, Some(map)), "1");
+        assert_eq!(thumbnail_label(6, Some(map)), "4");
+    }
+}

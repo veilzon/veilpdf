@@ -11,6 +11,7 @@ use gtk::prelude::*;
 use gtk::{gdk, glib, graphene};
 use libadwaita as adw;
 
+use crate::book_pages::BookMap;
 use crate::cache::ByteLru;
 use crate::canvas::DocumentCanvas;
 use crate::engine::{spawn_worker, Command, Event, RenderJob, RenderKey, Rendered, THUMB_WIDTH_PX};
@@ -594,6 +595,89 @@ pub fn stack_page_for(has_doc: bool, loading: bool) -> &'static str {
     }
 }
 
+/// Text shown in the page box, status bar and fullscreen HUD for the current
+/// page. When a document has a printed-page map (e.g. PDF page 15 is printed
+/// page 14), the page entry displays and accepts book page numbers while the
+/// status bar shows both numbers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageIndicator {
+    pub entry: String,
+    pub total_label: String,
+    pub status: String,
+    pub hud: String,
+    pub placeholder: &'static str,
+    pub tooltip: String,
+}
+
+impl PageIndicator {
+    pub fn new(
+        current_page0: usize,
+        total: usize,
+        book_map: Option<BookMap>,
+        zoom: f32,
+        mode_name: &str,
+    ) -> Self {
+        let pdf_page = current_page0 + 1;
+        let zoom_pct = zoom_percent(zoom);
+        let Some(map) = book_map else {
+            return Self {
+                entry: pdf_page.to_string(),
+                total_label: format!("/ {total}"),
+                status: format!("Sayfa {pdf_page} / {total} · %{zoom_pct} {mode_name}"),
+                hud: format!("{pdf_page} / {total}"),
+                placeholder: "1",
+                tooltip: "Sayfa numarası (Enter ile git)".to_string(),
+            };
+        };
+        let book_page = map.book_page_for_pdf(current_page0);
+        let book_total = map.book_total(total).max(1);
+        let numbered = book_page > 0;
+        let entry = if numbered {
+            book_page.to_string()
+        } else {
+            String::new()
+        };
+        let status = if numbered {
+            format!("Kitap {book_page} · PDF {pdf_page} / {total} · %{zoom_pct} {mode_name}")
+        } else {
+            format!("PDF {pdf_page} / {total} · %{zoom_pct} {mode_name}")
+        };
+        let hud = if numbered {
+            format!("Kitap {book_page} / {book_total}")
+        } else {
+            format!("{pdf_page} / {total}")
+        };
+        Self {
+            entry,
+            total_label: format!("/ {book_total}"),
+            status,
+            hud,
+            placeholder: "–",
+            tooltip: "Kitap sayfası numarası (Enter ile git)".to_string(),
+        }
+    }
+
+    /// Resolves typed page-box input to a 0-based PDF page index. Book maps
+    /// interpret the number as the printed page number; results are clamped to
+    /// the document bounds.
+    pub fn target_page(input: i64, total: usize, book_map: Option<BookMap>) -> Option<usize> {
+        if total == 0 {
+            return None;
+        }
+        if input <= 0 {
+            return Some(0);
+        }
+        if let Some(map) = book_map {
+            return map.pdf_index_for_book(input, total);
+        }
+        if input == 1 {
+            return Some(0);
+        }
+        let last = (total - 1) as i64;
+        Some((input - 1).min(last) as usize)
+    }
+}
+
 pub fn texture_from_rendered(image: Rendered) -> (gdk::Texture, usize) {
     let bytes_len = image.width as usize * image.height as usize * 4;
     let bytes = glib::Bytes::from_owned(image.bgra);
@@ -1074,9 +1158,17 @@ impl Viewer {
         self.animate_to(tx, ty);
     }
 
-    pub fn go_to_page_number(self: &Rc<Self>, one_based: usize) {
-        let page = one_based.saturating_sub(1);
-        self.jump_to_page(page);
+    pub fn go_to_page_number(self: &Rc<Self>, number: i64) {
+        let target = {
+            let core = self.core.borrow();
+            let Some(doc) = &core.doc else {
+                return;
+            };
+            PageIndicator::target_page(number, doc.meta.pages.len(), doc.meta.book_map)
+        };
+        if let Some(target) = target {
+            self.jump_to_page(target);
+        }
     }
 
     pub fn next_page(self: &Rc<Self>) {
@@ -1105,6 +1197,9 @@ impl Viewer {
             (core.scroll_x, core.scroll_y)
         };
         if (sx - target_x).abs() < 0.5 && (sy - target_y).abs() < 0.5 {
+            // Normalize the page box when the target is already on screen
+            // (e.g. typing a clamped/out-of-range page number).
+            self.sync_indicators();
             return;
         }
         self.begin_interaction();
@@ -1739,7 +1834,7 @@ impl Viewer {
     // ----- UI syncing --------------------------------------------------------
 
     pub fn sync_ui(&self) {
-        let (has_doc, loading, title, page, total, zoom, mode_name) = {
+        let (has_doc, loading, title, page0, total, zoom, mode_name, book_map) = {
             let core = self.core.borrow();
             let has_doc = core.doc.is_some();
             let total = core.doc.as_ref().map(|d| d.meta.pages.len()).unwrap_or(0);
@@ -1750,18 +1845,27 @@ impl Viewer {
                 .or_else(|| core.pending_path.as_ref().and_then(|p| p.file_name()))
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "VeilPDF".to_string());
-            let page = core.current_page + 1;
             let mode_name = core.zoom_mode_name();
+            let book_map = core.doc.as_ref().and_then(|d| d.meta.book_map);
             (
                 has_doc,
                 core.loading,
                 title,
-                page,
+                core.current_page,
                 total,
                 core.zoom,
                 mode_name,
+                book_map,
             )
         };
+        let page = page0 + 1;
+        let indicator = PageIndicator::new(
+            page0,
+            total,
+            if has_doc { book_map } else { None },
+            zoom,
+            mode_name,
+        );
 
         self.ui.loader_spinner.set_spinning(loading);
         self.ui.loader_spinner.set_visible(loading);
@@ -1800,30 +1904,30 @@ impl Viewer {
         self.ui.sidebar_btn.set_visible(has_doc);
 
         self.syncing_ui.set(true);
-        let page_text = page.to_string();
-        if self.ui.page_entry.text() != page_text.as_str() {
-            self.ui.page_entry.set_text(&page_text);
+        if self.ui.page_entry.text() != indicator.entry.as_str() {
+            self.ui.page_entry.set_text(&indicator.entry);
         }
-        self.ui.page_total_label.set_text(&format!("/ {total}"));
+        self.ui.page_total_label.set_text(&indicator.total_label);
+        self.ui
+            .page_entry
+            .set_placeholder_text(Some(indicator.placeholder));
+        self.ui
+            .page_entry
+            .set_tooltip_text(Some(&indicator.tooltip));
         self.ui
             .zoom_label
             .set_text(&format!("{}%", zoom_percent(zoom)));
         self.syncing_ui.set(false);
 
         let status = if has_doc {
-            format!(
-                "Sayfa {page} / {total} · %{} {mode_name}",
-                zoom_percent(zoom)
-            )
+            indicator.status.clone()
         } else if loading {
             "Belge açılıyor…".to_string()
         } else {
             "PDF açmak için Aç düğmesini kullanın".to_string()
         };
         self.ui.status_label.set_label(&status);
-        self.ui
-            .hud_page_label
-            .set_text(&format!("{page} / {total}"));
+        self.ui.hud_page_label.set_text(&indicator.hud);
         self.ui
             .hud_zoom_label
             .set_text(&format!("{}%", zoom_percent(zoom)));
@@ -1845,35 +1949,35 @@ impl Viewer {
     }
 
     fn sync_indicators(&self) {
-        let (page, total, zoom, mode_name) = {
+        let (page0, total, zoom, mode_name, book_map) = {
             let core = self.core.borrow();
             let total = core.doc.as_ref().map(|d| d.meta.pages.len()).unwrap_or(0);
             (
-                core.current_page + 1,
+                core.current_page,
                 total,
                 core.zoom,
                 core.zoom_mode_name(),
+                core.doc.as_ref().and_then(|d| d.meta.book_map),
             )
         };
         if total == 0 {
             return;
         }
+        let indicator = PageIndicator::new(page0, total, book_map, zoom, mode_name);
+        let page = page0 + 1;
         self.syncing_ui.set(true);
-        let page_text = page.to_string();
-        if self.ui.page_entry.text() != page_text.as_str() {
-            self.ui.page_entry.set_text(&page_text);
+        if self.ui.page_entry.text() != indicator.entry.as_str() {
+            self.ui.page_entry.set_text(&indicator.entry);
+        }
+        if self.ui.page_total_label.text() != indicator.total_label.as_str() {
+            self.ui.page_total_label.set_text(&indicator.total_label);
         }
         self.ui
             .zoom_label
             .set_text(&format!("{}%", zoom_percent(zoom)));
         self.syncing_ui.set(false);
-        self.ui.status_label.set_label(&format!(
-            "Sayfa {page} / {total} · %{} {mode_name}",
-            zoom_percent(zoom)
-        ));
-        self.ui
-            .hud_page_label
-            .set_text(&format!("{page} / {total}"));
+        self.ui.status_label.set_label(&indicator.status);
+        self.ui.hud_page_label.set_text(&indicator.hud);
         self.ui
             .hud_zoom_label
             .set_text(&format!("{}%", zoom_percent(zoom)));
@@ -2099,6 +2203,7 @@ mod tests {
             outline: vec![],
             title: None,
             links: vec![],
+            book_map: None,
         }
     }
 
@@ -2117,6 +2222,47 @@ mod tests {
         assert_eq!(stack_page_for(false, false), "welcome");
         assert_eq!(stack_page_for(true, false), "viewer");
         assert_eq!(stack_page_for(true, true), "viewer");
+    }
+
+    #[test]
+    fn page_indicator_without_book_map_uses_pdf_numbers() {
+        let ind = PageIndicator::new(1, 10, None, 1.0, "Genişliğe sığdır");
+        assert_eq!(ind.entry, "2");
+        assert_eq!(ind.total_label, "/ 10");
+        assert_eq!(ind.status, "Sayfa 2 / 10 · %100 Genişliğe sığdır");
+        assert_eq!(ind.hud, "2 / 10");
+        assert_eq!(ind.placeholder, "1");
+        assert_eq!(ind.tooltip, "Sayfa numarası (Enter ile git)");
+        assert_eq!(PageIndicator::target_page(5, 10, None), Some(4));
+        assert_eq!(PageIndicator::target_page(1, 10, None), Some(0));
+        assert_eq!(PageIndicator::target_page(0, 10, None), Some(0));
+        assert_eq!(PageIndicator::target_page(99, 10, None), Some(9));
+        assert_eq!(PageIndicator::target_page(5, 0, None), None);
+    }
+
+    #[test]
+    fn page_indicator_with_book_map_shows_and_accepts_book_pages() {
+        let map = BookMap::new(-9); // PDF 61 is printed page 52.
+        let ind = PageIndicator::new(60, 100, Some(map), 1.5, "Özel");
+        assert_eq!(ind.entry, "52");
+        assert_eq!(ind.total_label, "/ 91");
+        assert_eq!(ind.status, "Kitap 52 · PDF 61 / 100 · %150 Özel");
+        assert_eq!(ind.hud, "Kitap 52 / 91");
+        assert_eq!(ind.placeholder, "–");
+        assert_eq!(ind.tooltip, "Kitap sayfası numarası (Enter ile git)");
+        assert_eq!(PageIndicator::target_page(52, 100, Some(map)), Some(60));
+        assert_eq!(PageIndicator::target_page(1, 100, Some(map)), Some(9));
+        assert_eq!(PageIndicator::target_page(99, 100, Some(map)), Some(99));
+        assert_eq!(PageIndicator::target_page(500, 100, Some(map)), Some(99));
+        assert_eq!(PageIndicator::target_page(0, 100, Some(map)), Some(0));
+        assert_eq!(PageIndicator::target_page(52, 0, Some(map)), None);
+
+        // Unnumbered front matter leaves the numeric entry empty.
+        let front = PageIndicator::new(2, 100, Some(map), 1.0, "Genişliğe sığdır");
+        assert_eq!(front.entry, "");
+        assert_eq!(front.status, "PDF 3 / 100 · %100 Genişliğe sığdır");
+        assert_eq!(front.hud, "3 / 100");
+        assert_eq!(front.total_label, "/ 91");
     }
 
     #[test]

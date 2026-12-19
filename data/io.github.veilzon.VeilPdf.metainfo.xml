@@ -58,6 +58,12 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.1.6" date="2026-12-19">
+      <description>
+        <p>Go by printed book page: VeilPDF samples page edges with PDFium's text layer at open, detects the constant offset between printed page numbers and PDF pages, and lets the page box accept and display book page numbers while the status bar shows both (e.g. Kitap 14 · PDF 15 / 193). Thumbnail labels follow the book numbering; scanned PDFs without a text layer keep plain PDF numbering.</p>
+        <p xml:lang="tr">Kitap sayfasıyla git: VeilPDF açılışta PDFium metin katmanından sayfa kenarlarındaki basılı numaraları örnekleyip kitap sayfası ile PDF sayfası arasındaki sabit kaymayı algılar; sayfa kutusu kitap sayfası numarasını kabul edip gösterir, durum çubuğu iki numarayı birlikte yazar (ör. Kitap 14 · PDF 15 / 193). Küçük resim etiketleri de kitap numaralandırmasını izler; metin katmanı olmayan taranmış PDF'lerde PDF numaralandırması korunur.</p>
+      </description>
+    </release>
     <release version="0.1.5" date="2026-12-19">
       <description>
         <p>In-app automatic updates: VeilPDF checks GitHub on every launch, downloads the latest .deb on approval and installs it via pkexec/polkit. The bundled icons are synced to the user icon theme at startup so the taskbar, app menu and About window always show the current logo.</p>

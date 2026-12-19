@@ -12,6 +12,9 @@ use std::time::Instant;
 
 use pdfium_render::prelude::*;
 
+use crate::book_pages::{
+    detect_printed_page_number, infer_book_map, sample_indices, TextChar, EDGE_BAND_FRACTION,
+};
 use crate::links::{
     sanitize_url, LinkRect, PageLink, PdfPoint, QrCode, QR_SCAN_HALF_PT, QR_SCAN_SCALE,
 };
@@ -22,6 +25,8 @@ use crate::tiles::{page_px_size, tile_rect, TileRect};
 pub const BASE_WIDTH_PX: u32 = 900;
 /// Width in device pixels of sidebar thumbnails.
 pub const THUMB_WIDTH_PX: u32 = 160;
+/// Number of pages sampled for printed ("book") page number detection.
+const BOOK_SCAN_SAMPLE_PAGES: usize = 16;
 
 /// Render flags from `fpdfview.h`: draw annotation appearances and cap
 /// PDFium's decoded-image cache so huge embedded images cannot exhaust memory.
@@ -276,9 +281,18 @@ impl Renderer {
             return Err("Belgede açılabilir sayfa bulunamadı.".to_string());
         }
 
-        let mut pages = Vec::with_capacity(page_count as usize);
-        let mut links_by_page = Vec::with_capacity(page_count as usize);
+        let page_total = page_count as usize;
+        let sample = sample_indices(page_total, BOOK_SCAN_SAMPLE_PAGES);
+        let mut sample_cursor = 0usize;
+        let mut labels: Vec<Option<u32>> = vec![None; page_total];
+        let mut pages = Vec::with_capacity(page_total);
+        let mut links_by_page = Vec::with_capacity(page_total);
         for index in 0..page_count {
+            let index0 = index as usize;
+            let sample_this = sample.get(sample_cursor) == Some(&index0);
+            if sample_this {
+                sample_cursor += 1;
+            }
             let page = unsafe { b.FPDF_LoadPage(raw, index) };
             let (info, links) = if page.is_null() {
                 (
@@ -301,6 +315,14 @@ impl Renderer {
                 } else {
                     Vec::new()
                 };
+                if sample_this {
+                    let chars = collect_edge_text_chars(b, page, info.height_pt);
+                    labels[index0] = detect_printed_page_number(
+                        &chars,
+                        info.width_pt as f64,
+                        info.height_pt as f64,
+                    );
+                }
                 unsafe { b.FPDF_ClosePage(page) };
                 (info, links)
             };
@@ -310,12 +332,14 @@ impl Renderer {
 
         let title = get_meta_text(b, raw, "Title").filter(|t| !t.is_empty());
         let outline = collect_outline(b, raw, pages.len());
+        let book_map = infer_book_map(&labels);
 
         let meta = DocumentMeta {
             pages,
             outline,
             title,
             links: links_by_page,
+            book_map,
         };
         self.doc = Some(OpenDoc {
             raw,
@@ -696,6 +720,60 @@ fn collect_outline(
         if !first.is_null() {
             walk(b, doc, first, 0, page_count, &mut out);
         }
+    }
+    out
+}
+
+/// Collects text glyph boxes from the top and bottom edge bands of a page.
+/// Only these bands are needed to detect the printed page number, so the
+/// intermediate vector stays small even for text-heavy pages.
+fn collect_edge_text_chars(
+    b: &dyn PdfiumLibraryBindings,
+    page: FPDF_PAGE,
+    page_height_pt: f32,
+) -> Vec<TextChar> {
+    let mut out = Vec::new();
+    if !page_height_pt.is_finite() || page_height_pt <= 0.0 {
+        return out;
+    }
+    let height = page_height_pt as f64;
+    let band = height * EDGE_BAND_FRACTION;
+    unsafe {
+        let text_page = b.FPDFText_LoadPage(page);
+        if text_page.is_null() {
+            return out;
+        }
+        let count = b.FPDFText_CountChars(text_page);
+        if count > 0 {
+            for i in 0..count {
+                let unicode = b.FPDFText_GetUnicode(text_page, i) as u32;
+                let Some(ch) = char::from_u32(unicode) else {
+                    continue;
+                };
+                if ch == '\0' || ch.is_control() {
+                    continue;
+                }
+                let (mut left, mut right, mut bottom, mut top) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                if b.FPDFText_GetCharBox(text_page, i, &mut left, &mut right, &mut bottom, &mut top)
+                    == 0
+                {
+                    continue;
+                }
+                if !(left.is_finite() && right.is_finite() && bottom.is_finite() && top.is_finite())
+                {
+                    continue;
+                }
+                let center_y = (bottom + top) * 0.5;
+                if center_y < 0.0 || center_y > height {
+                    continue;
+                }
+                if center_y <= band || center_y >= height - band {
+                    let ch = if ch.is_whitespace() { ' ' } else { ch };
+                    out.push(TextChar::new(ch, left, right, bottom, top));
+                }
+            }
+        }
+        b.FPDFText_ClosePage(text_page);
     }
     out
 }

@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use veilpdf::book_pages::BookMap;
 use veilpdf::engine::{
     resolve_pdfium_path, spawn_worker, Command, Event, RenderJob, RenderKey, Renderer,
     BASE_WIDTH_PX, THUMB_WIDTH_PX,
@@ -31,6 +32,7 @@ fn opens_sample_with_metadata_and_outline() {
     assert!((meta.pages[3].width_pt - 842.0).abs() < 0.5);
     assert!((meta.pages[3].height_pt - 595.0).abs() < 0.5);
     assert_eq!(meta.title.as_deref(), Some("VeilPDF Numune Belgesi"));
+    assert_eq!(meta.book_map, None);
 
     let titles: Vec<_> = meta.outline.iter().map(|e| e.title.as_str()).collect();
     assert!(titles.contains(&"Bölüm 1: Giriş"), "outline: {titles:?}");
@@ -53,6 +55,22 @@ fn opens_sample_with_metadata_and_outline() {
         .find(|e| e.title == "Ek: Manzara sayfa")
         .unwrap();
     assert_eq!(last.page, Some(3));
+}
+
+#[test]
+fn detects_book_page_map_from_printed_footer_numbers() {
+    let mut r = new_renderer();
+    let meta = r
+        .open(&fixture("book_pages.pdf"))
+        .expect("book_pages.pdf açılmalı");
+    assert_eq!(meta.pages.len(), 7);
+    assert_eq!(meta.book_map, Some(BookMap::new(-3)));
+    let map = meta.book_map.unwrap();
+    assert_eq!(map.book_page_for_pdf(3), 1);
+    assert_eq!(map.book_page_for_pdf(6), 4);
+    assert_eq!(map.pdf_index_for_book(1, meta.pages.len()), Some(3));
+    assert_eq!(map.pdf_index_for_book(4, meta.pages.len()), Some(6));
+    assert_eq!(map.book_total(meta.pages.len()), 4);
 }
 
 #[test]

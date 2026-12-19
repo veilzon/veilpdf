@@ -53,7 +53,9 @@ fn self_test(paths: &[PathBuf]) -> i32 {
 }
 
 fn self_test_one(renderer: &mut Renderer, path: &Path) -> Result<(), String> {
+    let opened = Instant::now();
     let meta = renderer.open(path)?;
+    let open_ms = opened.elapsed().as_secs_f64() * 1000.0;
     let pages = meta.pages.len();
     if pages == 0 {
         return Err("Belgede sayfa yok".to_string());
@@ -109,8 +111,9 @@ fn self_test_one(renderer: &mut Renderer, path: &Path) -> Result<(), String> {
     let tile_count = cols * rows;
 
     println!(
-        "[self-test] {} | {pages} sayfa | base {}x{} {:.1} ms | thumb {}x{} {:.1} ms | {tile_count} tile ({}x{}) toplam {:.1} ms, en yavaş {:.1} ms | max_tile {}x{} ({} KiB)",
+        "[self-test] {} | {pages} sayfa | açılış {:.1} ms | base {}x{} {:.1} ms | thumb {}x{} {:.1} ms | {tile_count} tile ({}x{}) toplam {:.1} ms, en yavaş {:.1} ms | max_tile {}x{} ({} KiB)",
         path.display(),
+        open_ms,
         base.width,
         base.height,
         base_ms,
@@ -125,6 +128,14 @@ fn self_test_one(renderer: &mut Renderer, path: &Path) -> Result<(), String> {
         max_h,
         max_bytes / 1024
     );
+    match meta.book_map {
+        Some(map) => println!(
+            "[self-test] kitap sayfası eşlemesi: basılı sayfa = PDF {:+} (son basılı sayfa {})",
+            map.offset,
+            map.book_total(pages)
+        ),
+        None => println!("[self-test] kitap sayfası eşlemesi: yok"),
+    }
     Ok(())
 }
 

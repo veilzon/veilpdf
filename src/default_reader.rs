@@ -17,7 +17,10 @@ pub const XPDF_MIME: &str = "application/x-pdf";
 const ICON_SVG: &str = include_str!("../data/icons/io.github.veilzon.VeilPdf.svg");
 const ICON_SYMBOLIC_SVG: &str =
     include_str!("../data/icons/io.github.veilzon.VeilPdf-symbolic.svg");
+const ICON_16: &[u8] = include_bytes!("../data/icons/io.github.veilzon.VeilPdf-16.png");
+const ICON_32: &[u8] = include_bytes!("../data/icons/io.github.veilzon.VeilPdf-32.png");
 const ICON_48: &[u8] = include_bytes!("../data/icons/io.github.veilzon.VeilPdf-48.png");
+const ICON_64: &[u8] = include_bytes!("../data/icons/io.github.veilzon.VeilPdf-64.png");
 const ICON_128: &[u8] = include_bytes!("../data/icons/io.github.veilzon.VeilPdf-128.png");
 const ICON_256: &[u8] = include_bytes!("../data/icons/io.github.veilzon.VeilPdf-256.png");
 const ICON_512: &[u8] = include_bytes!("../data/icons/io.github.veilzon.VeilPdf-512.png");
@@ -110,6 +113,66 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(path, bytes).map_err(|e| format!("Dosya yazılamadı ({}): {e}", path.display()))
 }
 
+/// Writes the bundled icons into the per-user hicolor theme when their content
+/// differs from what is already installed. Returns true when something changed.
+fn write_icons_to(base: &Path) -> Result<bool, String> {
+    let icons = base.join("icons/hicolor");
+    let mut files: Vec<(PathBuf, &[u8])> = vec![
+        (
+            icons.join("scalable/apps").join(format!("{APP_ID}.svg")),
+            ICON_SVG.as_bytes(),
+        ),
+        (
+            icons
+                .join("symbolic/apps")
+                .join(format!("{APP_ID}-symbolic.svg")),
+            ICON_SYMBOLIC_SVG.as_bytes(),
+        ),
+    ];
+    for (size, bytes) in [
+        (16, ICON_16),
+        (32, ICON_32),
+        (48, ICON_48),
+        (64, ICON_64),
+        (128, ICON_128),
+        (256, ICON_256),
+        (512, ICON_512),
+    ] {
+        files.push((
+            icons
+                .join(format!("{size}x{size}/apps"))
+                .join(format!("{APP_ID}.png")),
+            bytes,
+        ));
+    }
+
+    let mut changed = false;
+    for (path, bytes) in files {
+        let same = std::fs::read(&path)
+            .map(|existing| existing == bytes)
+            .unwrap_or(false);
+        if !same {
+            write_file(&path, bytes)?;
+            changed = true;
+        }
+    }
+    if changed {
+        // Best-effort icon cache refresh; harmless if the tool is missing.
+        let _ = Command::new("gtk-update-icon-cache")
+            .args(["-q", "-t", "-f"])
+            .arg(&icons)
+            .status();
+    }
+    Ok(changed)
+}
+
+/// Ensures the user-local application icon matches the running VeilPDF build.
+/// This also replaces icons left behind by older versions when running from a
+/// development checkout or after an in-app update.
+pub fn sync_user_icons() {
+    let _ = write_icons_to(&data_home());
+}
+
 /// Installs a per-user desktop entry and icons if VeilPDF is not installed
 /// system-wide. Returns `Ok(())` when a desktop entry is available.
 pub fn ensure_desktop_entry() -> Result<(), String> {
@@ -126,38 +189,7 @@ pub fn ensure_desktop_entry() -> Result<(), String> {
         &base.join("applications").join(DESKTOP_ID),
         entry.as_bytes(),
     )?;
-
-    let icons = base.join("icons/hicolor");
-    write_file(
-        &icons.join("scalable/apps").join(format!("{APP_ID}.svg")),
-        ICON_SVG.as_bytes(),
-    )?;
-    write_file(
-        &icons
-            .join("symbolic/apps")
-            .join(format!("{APP_ID}-symbolic.svg")),
-        ICON_SYMBOLIC_SVG.as_bytes(),
-    )?;
-    for (size, bytes) in [
-        (48, ICON_48),
-        (128, ICON_128),
-        (256, ICON_256),
-        (512, ICON_512),
-    ] {
-        write_file(
-            &icons
-                .join(format!("{size}x{size}/apps"))
-                .join(format!("{APP_ID}.png")),
-            bytes,
-        )?;
-    }
-
-    // Best-effort icon cache refresh; harmless if the tool is missing.
-    let cache_dir = icons.clone();
-    let _ = Command::new("gtk-update-icon-cache")
-        .args(["-q", "-t", "-f"])
-        .arg(&cache_dir)
-        .status();
+    write_icons_to(&base)?;
     Ok(())
 }
 
@@ -297,6 +329,45 @@ mod tests {
         assert!(!mimeapps_assigns(only_added, PDF_MIME, DESKTOP_ID));
         let other = "[Default Applications]\napplication/pdf=org.kde.okular.desktop;\n";
         assert!(!mimeapps_assigns(other, PDF_MIME, DESKTOP_ID));
+    }
+
+    #[test]
+    fn sync_icons_replaces_stale_user_icons_only_when_changed() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("veilpdf-icons-test-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+
+        assert!(write_icons_to(&base).unwrap());
+        let icon = base
+            .join("icons/hicolor/256x256/apps")
+            .join(format!("{APP_ID}.png"));
+        assert_eq!(std::fs::read(&icon).unwrap(), ICON_256);
+        assert_eq!(
+            std::fs::read(
+                base.join("icons/hicolor/scalable/apps")
+                    .join(format!("{APP_ID}.svg"))
+            )
+            .unwrap(),
+            ICON_SVG.as_bytes()
+        );
+        // The 16px toolbar/icon size is bundled too.
+        assert!(base
+            .join("icons/hicolor/16x16/apps")
+            .join(format!("{APP_ID}.png"))
+            .is_file());
+        // Second run is a no-op.
+        assert!(!write_icons_to(&base).unwrap());
+
+        // An old icon left by a previous version is overwritten.
+        std::fs::write(&icon, b"old logo bytes").unwrap();
+        assert!(write_icons_to(&base).unwrap());
+        assert_eq!(std::fs::read(&icon).unwrap(), ICON_256);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

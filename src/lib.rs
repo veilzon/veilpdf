@@ -12,4 +12,5 @@ pub mod progress;
 pub mod recent;
 pub mod sidebar;
 pub mod tiles;
+pub mod updater;
 pub mod viewer;

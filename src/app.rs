@@ -1,7 +1,7 @@
 //! VeilPDF GTK/libadwaita application: window, Okular-style layout, welcome
 //! screen, actions, drag & drop, keyboard shortcuts and fullscreen HUD.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
@@ -18,6 +18,7 @@ use crate::engine;
 use crate::model::ZoomMode;
 use crate::recent;
 use crate::sidebar::SidebarUi;
+use crate::updater::{self, UpdateInfo};
 use crate::viewer::{UiHandles, Viewer};
 
 type ViewerSlot = Rc<RefCell<Weak<Viewer>>>;
@@ -33,6 +34,9 @@ struct AppState {
     window: RefCell<Option<gtk::ApplicationWindow>>,
     toast_overlay: RefCell<Option<adw::ToastOverlay>>,
     default_ui: RefCell<Option<DefaultUi>>,
+    update_checking: Cell<bool>,
+    update_busy: Cell<bool>,
+    update_progress: RefCell<Option<adw::MessageDialog>>,
 }
 
 impl AppState {
@@ -43,6 +47,9 @@ impl AppState {
             window: RefCell::new(None),
             toast_overlay: RefCell::new(None),
             default_ui: RefCell::new(None),
+            update_checking: Cell::new(false),
+            update_busy: Cell::new(false),
+            update_progress: RefCell::new(None),
         }
     }
 }
@@ -652,6 +659,7 @@ fn present_window(app: &adw::Application, state: &Rc<AppState>, start_in_viewer:
         Some("Varsayılan PDF okuyucu yap"),
         Some("app.default-reader"),
     );
+    menu.append(Some("Güncellemeleri denetle"), Some("app.check-updates"));
     menu.append(Some("Klavye kısayolları"), Some("app.shortcuts"));
     menu.append(Some("VeilPDF Hakkında"), Some("app.about"));
     menu_btn.set_menu_model(Some(&menu));
@@ -1155,6 +1163,7 @@ fn present_window(app: &adw::Application, state: &Rc<AppState>, start_in_viewer:
     }
 
     window.present();
+    start_update_check(state, false);
 
     if state.smoke {
         let app = app.clone();
@@ -1201,6 +1210,212 @@ fn show_about() {
     about.present();
 }
 
+fn close_update_progress(state: &AppState) {
+    if let Some(dialog) = state.update_progress.borrow_mut().take() {
+        dialog.close();
+    }
+}
+
+fn show_update_progress(state: &Rc<AppState>, body: &str) {
+    close_update_progress(state);
+    let parent = state.window.borrow().clone();
+    let dialog =
+        adw::MessageDialog::new(parent.as_ref(), Some("VeilPDF güncelleniyor"), Some(body));
+    let spinner = gtk::Spinner::new();
+    spinner.set_spinning(true);
+    spinner.start();
+    spinner.set_halign(gtk::Align::Center);
+    spinner.set_margin_top(10);
+    spinner.set_margin_bottom(10);
+    dialog.set_extra_child(Some(&spinner));
+    dialog.present();
+    *state.update_progress.borrow_mut() = Some(dialog);
+}
+
+fn show_update_message(state: &Rc<AppState>, heading: &str, body: &str) {
+    let parent = state.window.borrow().clone();
+    let dialog = adw::MessageDialog::new(parent.as_ref(), Some(heading), Some(body));
+    dialog.add_response("ok", "Tamam");
+    dialog.set_default_response(Some("ok"));
+    dialog.set_close_response("ok");
+    dialog.present();
+}
+
+fn show_update_available(state: &Rc<AppState>, info: UpdateInfo) {
+    let parent = state.window.borrow().clone();
+    let body = format!(
+        "VeilPDF {} kullanılabilir.\nŞu anki sürüm: v{}.\n\nGüncelleme GitHub'dan indirilip polkit yetkisiyle kurulsun mu?",
+        info.version,
+        env!("CARGO_PKG_VERSION")
+    );
+    let dialog = adw::MessageDialog::new(parent.as_ref(), Some("Güncelleme mevcut"), Some(&body));
+    dialog.add_response("later", "Daha Sonra");
+    dialog.add_response("update", "Güncelle");
+    dialog.set_response_appearance("update", adw::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("update"));
+    dialog.set_close_response("later");
+    let state = state.clone();
+    dialog.connect_response(None, move |dialog: &adw::MessageDialog, response: &str| {
+        dialog.close();
+        if response == "update" {
+            begin_update_install(&state, info.clone());
+        }
+    });
+    dialog.present();
+}
+
+fn start_update_check(state: &Rc<AppState>, manual: bool) {
+    if state.smoke || updater::updates_disabled_by_env() {
+        if manual && !state.smoke {
+            show_toast(state, "Güncelleme denetimi devre dışı.");
+        }
+        return;
+    }
+    if state.update_checking.replace(true) {
+        return;
+    }
+    let (tx, rx) = async_channel::bounded(1);
+    let spawned = std::thread::Builder::new()
+        .name("veilpdf-update-check".to_string())
+        .spawn(move || {
+            let result = updater::check_for_update(env!("CARGO_PKG_VERSION"));
+            let _ = tx.send_blocking(result);
+        });
+    if let Err(error) = spawned {
+        state.update_checking.set(false);
+        if manual {
+            show_toast(
+                state,
+                &format!("Güncelleme denetimi başlatılamadı: {error}"),
+            );
+        }
+        return;
+    }
+    let state = state.clone();
+    glib::spawn_future_local(async move {
+        let result = rx
+            .recv()
+            .await
+            .unwrap_or_else(|_| Err("Güncelleme denetimi yanıt vermedi.".to_string()));
+        state.update_checking.set(false);
+        match result {
+            Ok(Some(info)) => show_update_available(&state, info),
+            Ok(None) => {
+                if manual {
+                    show_toast(
+                        &state,
+                        &format!("VeilPDF güncel (v{}).", env!("CARGO_PKG_VERSION")),
+                    );
+                }
+            }
+            Err(message) => {
+                if manual {
+                    show_update_message(&state, "Güncelleme denetlenemedi", &message);
+                } else {
+                    eprintln!("[veilpdf] güncelleme denetimi başarısız: {message}");
+                }
+            }
+        }
+    });
+}
+
+fn begin_update_install(state: &Rc<AppState>, info: UpdateInfo) {
+    if state.update_busy.replace(true) {
+        return;
+    }
+    if !updater::auto_install_supported() {
+        state.update_busy.set(false);
+        show_update_message(
+            state,
+            "Otomatik kurulum kullanılamıyor",
+            "Bu kopya paketlenmiş bir Pardus/Debian (.deb) kurulumu değil. Güncellemeyi GitHub sürümler sayfasından indirip kurabilirsiniz.",
+        );
+        return;
+    }
+    show_update_progress(state, "Güncelleme indiriliyor…");
+    let (dl_tx, dl_rx) = async_channel::bounded(1);
+    let info_download = info.clone();
+    let spawned = std::thread::Builder::new()
+        .name("veilpdf-update-download".to_string())
+        .spawn(move || {
+            let result = updater::download_update(&info_download);
+            let _ = dl_tx.send_blocking(result);
+        });
+    if let Err(error) = spawned {
+        close_update_progress(state);
+        state.update_busy.set(false);
+        show_update_message(
+            state,
+            "Güncelleme indirilemedi",
+            &format!("İndirme işlemi başlatılamadı: {error}"),
+        );
+        return;
+    }
+
+    let state = state.clone();
+    glib::spawn_future_local(async move {
+        let downloaded = dl_rx
+            .recv()
+            .await
+            .unwrap_or_else(|_| Err("İndirme işlemi yanıt vermedi.".to_string()));
+        let deb = match downloaded {
+            Ok(path) => path,
+            Err(message) => {
+                close_update_progress(&state);
+                state.update_busy.set(false);
+                show_update_message(&state, "Güncelleme indirilemedi", &message);
+                return;
+            }
+        };
+        if let Some(dialog) = state.update_progress.borrow().as_ref() {
+            dialog.set_body("Kuruluyor… Polkit yetkisi istenebilir.");
+        }
+        let (install_tx, install_rx) = async_channel::bounded(1);
+        let deb_install = deb.clone();
+        let spawned = std::thread::Builder::new()
+            .name("veilpdf-update-install".to_string())
+            .spawn(move || {
+                let result = updater::install_deb_via_pkexec(&deb_install);
+                if let Some(dir) = deb_install.parent() {
+                    let _ = std::fs::remove_dir_all(dir);
+                } else {
+                    let _ = std::fs::remove_file(&deb_install);
+                }
+                let _ = install_tx.send_blocking(result);
+            });
+        if let Err(error) = spawned {
+            if let Some(dir) = deb.parent() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            close_update_progress(&state);
+            state.update_busy.set(false);
+            show_update_message(
+                &state,
+                "Güncelleme kurulamadı",
+                &format!("Kurulum işlemi başlatılamadı: {error}"),
+            );
+            return;
+        }
+        let installed = install_rx
+            .recv()
+            .await
+            .unwrap_or_else(|_| Err("Kurulum işlemi yanıt vermedi.".to_string()));
+        close_update_progress(&state);
+        state.update_busy.set(false);
+        match installed {
+            Ok(()) => show_update_message(
+                &state,
+                "Güncelleme kuruldu",
+                &format!(
+                    "VeilPDF {} kuruldu. Yeni sürümün etkinleşmesi için VeilPDF'i kapatıp yeniden açın.",
+                    info.version
+                ),
+            ),
+            Err(message) => show_update_message(&state, "Güncelleme kurulamadı", &message),
+        }
+    });
+}
+
 pub fn run(open_paths: Vec<PathBuf>, smoke: bool) -> glib::ExitCode {
     let state = Rc::new(AppState::new(smoke));
 
@@ -1226,8 +1441,17 @@ pub fn run(open_paths: Vec<PathBuf>, smoke: bool) -> glib::ExitCode {
         action.connect_activate(move |_, _| show_about());
         app.add_action(&action);
     }
+    {
+        let st = state.clone();
+        let action = gio::SimpleAction::new("check-updates", None);
+        action.connect_activate(move |_, _| start_update_check(&st, true));
+        app.add_action(&action);
+    }
 
     app.connect_startup(|_| {
+        // Keep the user-local icon in sync with the running build before the
+        // first icon lookup (window, taskbar, About dialog).
+        default_reader::sync_user_icons();
         // GTK (and its display/theme) is initialized at startup; install the
         // custom stylesheet here so gdk::Display::default() is available.
         install_css();

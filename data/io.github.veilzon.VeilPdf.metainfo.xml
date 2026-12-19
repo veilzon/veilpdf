@@ -58,6 +58,12 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.1.5" date="2026-12-19">
+      <description>
+        <p>In-app automatic updates: VeilPDF checks GitHub on every launch, downloads the latest .deb on approval and installs it via pkexec/polkit. The bundled icons are synced to the user icon theme at startup so the taskbar, app menu and About window always show the current logo.</p>
+        <p xml:lang="tr">Uygulama içi otomatik güncelleme: VeilPDF her açılışta GitHub'ı denetler, onay verildiğinde en son .deb paketini indirip pkexec/polkit ile kurar. Gömülü ikonlar açılışta kullanıcı ikon temasına senkronlandığı için görev çubuğu, uygulama menüsü ve Hakkında penceresi her zaman güncel logoyu gösterir.</p>
+      </description>
+    </release>
     <release version="0.1.4" date="2026-12-19">
       <description>
         <p>Fresh minimal logo and modernized libadwaita styling with adaptive colors for light and dark themes. The header bar is now the real GtkWindow titlebar so Pardus/Cinnamon X11 no longer draws a separate window titlebar; CI verifies the CSD window hints and uploads GUI screenshots.</p>

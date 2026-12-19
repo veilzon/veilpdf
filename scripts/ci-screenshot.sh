@@ -46,11 +46,13 @@ run_app() {
   # Isolate portal/dconf state so the run is deterministic in CI.
   if [ -n "$pdf" ]; then
     env GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none NO_AT_BRIDGE=1 \
-      ADW_DEBUG_COLOR_SCHEME=prefer-light XDG_CONFIG_HOME="$cfg" XDG_DATA_HOME="$data" \
+      ADW_DEBUG_COLOR_SCHEME=prefer-light VEILPDF_DISABLE_UPDATE_CHECK=1 \
+      XDG_CONFIG_HOME="$cfg" XDG_DATA_HOME="$data" \
       ./target/release/veilpdf "$pdf" >"$TMP/${name}-app.log" 2>&1 &
   else
     env GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none NO_AT_BRIDGE=1 \
-      ADW_DEBUG_COLOR_SCHEME=prefer-light XDG_CONFIG_HOME="$cfg" XDG_DATA_HOME="$data" \
+      ADW_DEBUG_COLOR_SCHEME=prefer-light VEILPDF_DISABLE_UPDATE_CHECK=1 \
+      XDG_CONFIG_HOME="$cfg" XDG_DATA_HOME="$data" \
       ./target/release/veilpdf >"$TMP/${name}-app.log" 2>&1 &
   fi
   APP_PID=$!
@@ -105,6 +107,15 @@ run_app() {
   if [ "$bytes" -lt 20000 ]; then
     echo "FAIL: screenshot for $name looks empty" | tee -a "$LOG" >&2
     exit 1
+  fi
+
+  if [ "$name" = "viewer" ]; then
+    local synced_icon="$data/icons/hicolor/256x256/apps/io.github.veilzon.VeilPdf.png"
+    if ! cmp -s "$synced_icon" data/icons/io.github.veilzon.VeilPdf-256.png; then
+      echo "FAIL: startup icon sync did not update $synced_icon" | tee -a "$LOG" >&2
+      exit 1
+    fi
+    echo "user icon sync verified: $synced_icon" | tee -a "$LOG"
   fi
 
   kill "$APP_PID" 2>/dev/null || true

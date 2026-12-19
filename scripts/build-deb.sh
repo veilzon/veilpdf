@@ -66,7 +66,7 @@ if [ -z "$SHLIBS" ]; then
   echo "warning: dpkg-shlibdeps produced no dependencies; using static fallback" >&2
   SHLIBS="libc6 (>= 2.36), libgtk-4-1, libadwaita-1-0, libglib2.0-0, libcairo2, libpango-1.0-0, libgdk-pixbuf-2.0-0"
 fi
-DEPENDS="$SHLIBS, xdg-utils"
+DEPENDS="$SHLIBS, xdg-utils, pkexec, apt"
 
 INSTALLED_SIZE="$(du -sk "$STAGE/usr" | cut -f1)"
 cat > "$STAGE/DEBIAN/control" <<EOF
@@ -84,9 +84,10 @@ Description: Fast, touch-friendly PDF reader for Pardus 23 / ETAP 23
  VeilPDF is a lightweight PDF reader written in Rust with libadwaita and
  PDFium. It features Okular-style continuous scrolling, tiled vector
  rendering for lag-free high zoom, thumbnails and an outline sidebar,
- touch drag with inertia, pinch zoom, a fullscreen presentation mode and
- a one-click "set as default PDF reader" action. PDFium is bundled in
- /usr/lib/veilpdf so no extra system packages are needed.
+ touch drag with inertia, pinch zoom, a fullscreen presentation mode,
+ in-app updates via GitHub and polkit, and a one-click "set as default
+ PDF reader" action. PDFium is bundled in /usr/lib/veilpdf so no extra
+ system packages are needed.
 EOF
 
 cat > "$STAGE/DEBIAN/postinst" <<'EOF'

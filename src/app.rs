@@ -30,7 +30,7 @@ struct DefaultUi {
 struct AppState {
     smoke: bool,
     viewer: RefCell<Option<Rc<Viewer>>>,
-    window: RefCell<Option<adw::ApplicationWindow>>,
+    window: RefCell<Option<gtk::ApplicationWindow>>,
     toast_overlay: RefCell<Option<adw::ToastOverlay>>,
     default_ui: RefCell<Option<DefaultUi>>,
 }
@@ -100,44 +100,133 @@ fn install_css() {
     let provider = gtk::CssProvider::new();
     provider.load_from_data(
         r#"
-        .veilpdf-tool-btn { min-height: 38px; min-width: 38px; padding: 0 4px; border-radius: 10px; }
-        .veilpdf-open-btn { min-height: 38px; padding: 4px 12px; font-weight: 600; border-radius: 10px; }
-        .veilpdf-title { font-weight: 700; }
-        .veilpdf-page-entry { min-width: 44px; min-height: 34px; padding: 0 4px; font-weight: 700; font-size: 0.95rem; }
-        .veilpdf-page-total { font-weight: 600; opacity: 0.7; min-width: 34px; }
-        .veilpdf-zoom-label { font-weight: 700; min-width: 44px; font-size: 0.92rem; }
-        .veilpdf-zoom-popover { padding: 6px; }
-        .veilpdf-popover-btn { min-height: 38px; padding: 2px 10px; font-weight: 600; }
+        /* Window + real GtkWindow titlebar */
+        window.veilpdf-window { background-color: @window_bg_color; color: @window_fg_color; }
+        headerbar.veilpdf-header {
+            background-color: @headerbar_bg_color;
+            background-image: none;
+            color: @headerbar_fg_color;
+            box-shadow: none;
+            border-bottom: 1px solid alpha(currentColor, 0.08);
+            min-height: 50px;
+            padding: 4px 10px;
+        }
+        headerbar.veilpdf-header windowcontrols { margin: 0 2px; }
+
+        /* Header controls */
+        .veilpdf-title { font-weight: 700; font-size: 1.02rem; opacity: 0.92; }
+        .veilpdf-tool-btn {
+            min-height: 34px; min-width: 34px; padding: 0;
+            border-radius: 999px; border: none; background: transparent; box-shadow: none;
+        }
+        .veilpdf-tool-btn:hover { background-color: alpha(currentColor, 0.08); }
+        .veilpdf-tool-btn:active, .veilpdf-tool-btn:checked { background-color: alpha(currentColor, 0.14); }
+        .veilpdf-open-btn {
+            min-height: 36px; padding: 0 14px 0 12px; border-radius: 999px;
+            background-color: alpha(@accent_bg_color, 0.14); color: @accent_color;
+            border: none; box-shadow: none; font-weight: 600;
+        }
+        .veilpdf-open-btn:hover { background-color: alpha(@accent_bg_color, 0.22); }
+        .veilpdf-open-btn:active { background-color: alpha(@accent_bg_color, 0.30); }
+
+        .veilpdf-pill { background-color: alpha(currentColor, 0.055); border-radius: 999px; padding: 3px; }
+        .veilpdf-pill button {
+            min-height: 32px; min-width: 32px; padding: 0; border-radius: 999px;
+            border: none; background: transparent; box-shadow: none;
+        }
+        .veilpdf-pill button:hover { background-color: alpha(currentColor, 0.08); }
+        .veilpdf-pill button:active, .veilpdf-pill button:checked { background-color: alpha(currentColor, 0.14); }
+        .veilpdf-pill menubutton > button { background: transparent; border: none; box-shadow: none; }
+        .veilpdf-page-entry {
+            min-width: 40px; min-height: 32px; padding: 0 4px; border-radius: 999px;
+            border: none; box-shadow: none; background-color: alpha(currentColor, 0.075);
+            font-weight: 700; font-size: 0.95rem; color: @window_fg_color;
+        }
+        .veilpdf-page-entry:focus { background-color: @view_bg_color; box-shadow: inset 0 0 0 2px alpha(@accent_color, 0.45); }
+        .veilpdf-page-total { font-weight: 600; opacity: 0.58; min-width: 30px; font-size: 0.9rem; }
+        .veilpdf-zoom-label { font-weight: 700; min-width: 42px; font-size: 0.9rem; }
+        .veilpdf-zoom-popover { padding: 8px; }
+        .veilpdf-popover-btn { min-height: 36px; padding: 4px 10px; border-radius: 10px; font-weight: 600; }
+
+        /* Sidebar */
         .veilpdf-sidebar { background-color: @window_bg_color; }
-        .veilpdf-tabs button { min-height: 36px; font-weight: 700; padding: 4px 8px; }
-        .veilpdf-thumb-row { padding: 0; border-radius: 10px; margin: 0 8px 4px 8px; }
-        .veilpdf-thumb-row:hover { background-color: alpha(currentColor, 0.06); }
-        .veilpdf-thumb-content { padding: 8px 14px 4px 14px; border-radius: 12px; }
-        .veilpdf-thumb-frame { background-color: alpha(currentColor, 0.08); border-radius: 6px; }
-        .veilpdf-thumb-label { font-size: 0.82rem; font-weight: 700; opacity: 0.72; }
-        .veilpdf-outline-row { min-height: 42px; }
+        .veilpdf-tabs { background-color: alpha(currentColor, 0.055); border-radius: 13px; padding: 3px; }
+        .veilpdf-tabs button {
+            min-height: 32px; padding: 2px 8px; border-radius: 10px;
+            border: none; box-shadow: none; background: transparent;
+            font-weight: 600; font-size: 0.9rem; opacity: 0.68;
+        }
+        .veilpdf-tabs button:hover { background-color: alpha(currentColor, 0.06); opacity: 1; }
+        .veilpdf-tabs button:checked {
+            background-color: @card_bg_color; color: @card_fg_color; opacity: 1;
+            box-shadow: 0 1px 3px alpha(black, 0.14);
+        }
+        .veilpdf-thumb-row { padding: 0; border-radius: 14px; margin: 2px 8px 4px 8px; background: transparent; }
+        .veilpdf-thumb-row:hover { background-color: alpha(currentColor, 0.04); }
+        .veilpdf-thumb-content { padding: 10px 14px 6px 14px; border-radius: 14px; }
+        .veilpdf-thumb-frame {
+            background-color: alpha(currentColor, 0.07); border-radius: 10px;
+            box-shadow: inset 0 0 0 1px alpha(currentColor, 0.04);
+        }
+        .veilpdf-thumb-label { font-size: 0.8rem; font-weight: 700; opacity: 0.62; }
+        .veilpdf-outline-row { min-height: 42px; border-radius: 10px; margin: 1px 8px; }
         .veilpdf-outline-row:hover { background-color: alpha(currentColor, 0.06); }
-        .veilpdf-statusbar { background-color: @headerbar_bg_color; border-top: 1px solid @borders; min-height: 28px; }
-        .veilpdf-status-label { font-size: 0.82rem; opacity: 0.78; font-weight: 500; }
+
+        /* Status bar + scrollbar */
+        .veilpdf-statusbar { background-color: @window_bg_color; border-top: 1px solid alpha(currentColor, 0.07); min-height: 26px; }
+        .veilpdf-status-label { font-size: 0.8rem; opacity: 0.58; font-weight: 500; }
         .veilpdf-scrollbar { background: transparent; border: none; min-width: 10px; }
         .veilpdf-scrollbar trough { background: transparent; border: none; min-width: 8px; }
-        .veilpdf-scrollbar slider { min-width: 6px; min-height: 44px; border-radius: 999px; background-color: alpha(currentColor, 0.32); margin: 2px; }
-        .veilpdf-scrollbar:hover slider { background-color: alpha(currentColor, 0.55); }
-        .veilpdf-hud { background-color: alpha(#12141f, 0.90); color: white; border-radius: 999px; padding: 6px 10px; border: 1px solid alpha(white, 0.12); }
+        .veilpdf-scrollbar slider {
+            min-width: 6px; min-height: 44px; border-radius: 999px;
+            background-color: alpha(currentColor, 0.26); margin: 2px;
+        }
+        .veilpdf-scrollbar:hover slider { background-color: alpha(currentColor, 0.46); }
+
+        /* Fullscreen HUD */
+        .veilpdf-hud {
+            background-color: alpha(#0F1118, 0.92); color: white; border-radius: 999px;
+            padding: 6px 8px; border: 1px solid alpha(white, 0.10);
+            box-shadow: 0 8px 26px alpha(black, 0.30);
+        }
         .veilpdf-hud button { color: white; min-height: 40px; min-width: 40px; border-radius: 999px; padding: 4px; }
         .veilpdf-hud button:hover { background-color: alpha(white, 0.16); }
         .veilpdf-hud label { color: white; font-weight: 700; }
         .veilpdf-hud-page { min-width: 68px; }
         .veilpdf-hud-zoom { min-width: 46px; }
         .veilpdf-hud-sep { background-color: alpha(white, 0.20); min-width: 1px; margin: 8px 3px; }
-        .veilpdf-loading { padding: 16px 22px; border-radius: 16px; background-color: alpha(@window_bg_color, 0.88); box-shadow: 0 2px 8px alpha(black, 0.18); font-weight: 600; }
+
+        /* Loading overlay */
+        .veilpdf-loading {
+            padding: 18px 24px; border-radius: 18px;
+            background-color: @popover_bg_color; color: @popover_fg_color;
+            border: 1px solid alpha(currentColor, 0.08); box-shadow: 0 8px 26px alpha(black, 0.16);
+            font-weight: 600;
+        }
+
+        /* Welcome screen */
+        .veilpdf-welcome { background-color: @window_bg_color; }
         .veilpdf-welcome-title { font-weight: 800; }
-        .veilpdf-welcome-subtitle { font-size: 1.05rem; opacity: 0.72; }
-        .veilpdf-welcome-open { min-height: 52px; min-width: 250px; font-size: 1.05rem; font-weight: 700; border-radius: 999px; padding: 0 28px; }
-        .veilpdf-welcome-default { min-height: 44px; border-radius: 999px; padding: 0 20px; font-weight: 600; }
-        .veilpdf-welcome-hint { font-size: 0.84rem; opacity: 0.62; }
-        .veilpdf-recent-btn { padding: 7px 12px; border-radius: 10px; min-height: 40px; min-width: 360px; }
-        .veilpdf-recents-title { font-weight: 700; font-size: 0.88rem; opacity: 0.65; }
+        .veilpdf-welcome-subtitle { font-size: 1.02rem; opacity: 0.62; }
+        .veilpdf-welcome-open {
+            min-height: 50px; min-width: 250px; font-size: 1.03rem; font-weight: 700;
+            border-radius: 999px; padding: 0 28px;
+            box-shadow: 0 6px 18px alpha(@accent_bg_color, 0.28);
+        }
+        .veilpdf-welcome-default {
+            min-height: 40px; border-radius: 999px; padding: 0 18px; font-weight: 600;
+            background-color: alpha(currentColor, 0.05); border: 1px solid alpha(currentColor, 0.08);
+            box-shadow: none;
+        }
+        .veilpdf-welcome-default:hover { background-color: alpha(currentColor, 0.09); }
+        .veilpdf-welcome-hint { font-size: 0.82rem; opacity: 0.55; }
+        .veilpdf-recent-btn {
+            padding: 10px 14px; border-radius: 14px; min-height: 48px; min-width: 380px;
+            background-color: alpha(currentColor, 0.04); border: 1px solid alpha(currentColor, 0.06);
+            box-shadow: none;
+        }
+        .veilpdf-recent-btn:hover { background-color: alpha(currentColor, 0.08); border-color: alpha(currentColor, 0.10); }
+        .veilpdf-recents-title { font-weight: 700; font-size: 0.78rem; opacity: 0.55; }
         "#,
     );
     gtk::style_context_add_provider_for_display(
@@ -151,11 +240,12 @@ fn install_css() {
     highlight.load_from_data(
         r#"
         .veilpdf-thumb-content.veilpdf-current {
-            background-color: #d6e7ff;
-            border-radius: 12px;
+            background-color: alpha(@accent_bg_color, 0.16);
+            box-shadow: inset 0 0 0 1.5px alpha(@accent_color, 0.45);
+            border-radius: 14px;
         }
         .veilpdf-thumb-content.veilpdf-current .veilpdf-thumb-label {
-            color: #1c4f9c;
+            color: @accent_color;
             opacity: 1;
         }
         "#,
@@ -395,21 +485,27 @@ fn present_window(app: &adw::Application, state: &Rc<AppState>, start_in_viewer:
         .unwrap_or_else(|| PathBuf::from("/usr/lib/veilpdf/libpdfium.so"));
 
     // ----- Window & header bar ------------------------------------------------
-    let window = adw::ApplicationWindow::builder()
+    // Use GtkApplicationWindow with the AdwHeaderBar installed as the real
+    // GtkWindow titlebar. AdwApplicationWindow 1.2 hides an internal titlebar
+    // and keeps the header inside content, which can make X11 window managers
+    // draw a separate server-side titlebar on Pardus/Cinnamon.
+    let window = gtk::ApplicationWindow::builder()
         .application(app)
         .title("VeilPDF")
         .default_width(1280)
         .default_height(800)
         .icon_name(APP_ID)
         .build();
+    window.add_css_class("veilpdf-window");
     window.set_size_request(720, 480);
 
     let header = adw::HeaderBar::new();
-    header.add_css_class("flat");
+    header.add_css_class("veilpdf-header");
     // Window controls only on the trailing edge; no stray close button at the start.
     header.set_decoration_layout(Some(":minimize,maximize,close"));
     header.set_show_start_title_buttons(false);
     header.set_show_end_title_buttons(true);
+    window.set_titlebar(Some(&header));
 
     let sidebar_btn = icon_button("view-list-symbolic", "Kenar çubuğunu göster/gizle");
     {
@@ -422,7 +518,6 @@ fn present_window(app: &adw::Application, state: &Rc<AppState>, start_in_viewer:
     }
 
     let open_btn = gtk::Button::new();
-    open_btn.add_css_class("flat");
     open_btn.add_css_class("veilpdf-open-btn");
     open_btn.set_tooltip_text(Some("PDF Aç (Ctrl+O)"));
     let open_content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -445,7 +540,7 @@ fn present_window(app: &adw::Application, state: &Rc<AppState>, start_in_viewer:
             });
         });
     }
-    let start_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let start_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     start_box.append(&sidebar_btn);
     start_box.append(&open_btn);
     header.pack_start(&start_box);
@@ -504,6 +599,7 @@ fn present_window(app: &adw::Application, state: &Rc<AppState>, start_in_viewer:
         });
     }
     let page_box = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    page_box.add_css_class("veilpdf-pill");
     page_box.set_valign(gtk::Align::Center);
     page_box.append(&prev_page_btn);
     page_box.append(&page_entry);
@@ -530,8 +626,8 @@ fn present_window(app: &adw::Application, state: &Rc<AppState>, start_in_viewer:
         });
     }
     let zoom_group = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    zoom_group.add_css_class("veilpdf-pill");
     zoom_group.set_valign(gtk::Align::Center);
-    zoom_group.add_css_class("linked");
     zoom_group.append(&zoom_out_btn);
     zoom_group.append(&zoom_menu_btn);
     zoom_group.append(&zoom_in_btn);
@@ -560,7 +656,7 @@ fn present_window(app: &adw::Application, state: &Rc<AppState>, start_in_viewer:
     menu.append(Some("VeilPDF Hakkında"), Some("app.about"));
     menu_btn.set_menu_model(Some(&menu));
 
-    let end_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let end_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     end_box.set_valign(gtk::Align::Center);
     end_box.append(&page_box);
     end_box.append(&zoom_group);
@@ -768,7 +864,6 @@ fn present_window(app: &adw::Application, state: &Rc<AppState>, start_in_viewer:
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let btn = gtk::Button::new();
-            btn.add_css_class("flat");
             btn.add_css_class("veilpdf-recent-btn");
             btn.set_tooltip_text(Some(&path.to_string_lossy()));
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
@@ -840,12 +935,10 @@ fn present_window(app: &adw::Application, state: &Rc<AppState>, start_in_viewer:
     toast_overlay.set_hexpand(true);
     *state.toast_overlay.borrow_mut() = Some(toast_overlay.clone());
 
-    // AdwApplicationWindow does not accept set_titlebar(); in libadwaita 1.2 the
-    // AdwHeaderBar lives at the top of the window content instead.
+    // Window content is everything below the real GtkWindow titlebar.
     let root_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    root_box.append(&header);
     root_box.append(&toast_overlay);
-    window.set_content(Some(&root_box));
+    window.set_child(Some(&root_box));
 
     let ui = UiHandles {
         window: window.clone(),

@@ -21,6 +21,7 @@ Okular'daki sürekli aşağı kaydırma düzenini ve alışkanlıklarını temel
 - **Tıklanabilir bağlantılar ve QR kodları:** Sayfa içindeki `http`, `https` ve `mailto` bağlantıları ile QR kodları tek dokunuş/tıklamayla varsayılan tarayıcıda açılır (`xdg-open`, yoksa `gio open`). Bağlantı açıklaması taşımayan QR görselleri (ör. kapaktaki QR) dokunulan noktanın çevresinden PDFium ile taranıp `rqrr` ile çözülür; ek sistem bağımlılığı yoktur. Sürükleme yine kaydırır; imleç bağlantı/QR üzerinde el işaretine döner.
 - **Tam ekran sunum:** Üst çubuk, kenar çubuğu ve durum çubuğu gizlenir; üstte ortaya çıkan yüzer kontrol çubuğu (‹ sayfa ›, −, yüzde, +, çık) 3 saniye sonra kendiliğinden gizlenir, ekrana dokununca geri gelir. Ekran uykusu GTK inhibit ile engellenir. `F5`/`F11`/`Esc`.
 - **Tek tıkla varsayılan PDF okuyucu:** Karşılama ekranındaki "Varsayılan PDF okuyucu yap" düğmesi veya menüdeki aynı adlı eylem; gerekirse kullanıcı dizinine `.desktop` ve ikonları kurar, `xdg-mime` ile `application/pdf` (ve `application/x-pdf`) eşlemesini ayarlar. Yalnızca kullanıcının kendi oturumunu etkiler.
+- **Modern ve sade arayüz:** Minimal yeni logo, libadwaita adlandırılmış renkleriyle açık/koyu temaya uyumlu CSS, hap biçimli araç çubuğu kontrolleri ve segmentli kenar çubuğu sekmeleri. Başlık çubuğu ve küçültme/tam ekran/kapatma düğmeleri `GtkApplicationWindow` başlık çubuğu olarak tek parçadır; Pardus/Cinnamon X11'de ayrı bir pencere çerçevesi oluşmaz.
 - **Karşılama ekranı:** Logo, büyük "PDF Aç" düğmesi, varsayılan okuyucu düğmesi ve son açılan 6 belge. PDF'yi pencereye sürükleyip bırakmak da mümkün. PDF dosya yöneticisinden veya komut satırından açıldığında karşılama ekranı gösterilmez; doğrudan görüntüleyici ve kısa bir yükleme katmanı gelir.
 - **Son okuma konumundan devam:** Her PDF için son sayfa, sayfa içi konum ve zoom `~/.config/veilpdf/progress.txt` içinde saklanır; belge yeniden açıldığında kaldığın yerden devam eder.
 - **Çevrimdışı ve bağımsız çalışma:** PDFium (`libpdfium.so`) `.deb` paketinin içinde gelir; Pardus 23'te ek kurulum gerekmez. Pardus 23'ün X11/Cinnamon tabanına ve düşük donanımlı (2 GB RAM) ETAP tahtalarına göre tasarlanmıştır.
@@ -29,11 +30,11 @@ Okular'daki sürekli aşağı kaydırma düzenini ve alışkanlıklarını temel
 
 ## Kurulum (Pardus 23 / ETAP 23)
 
-1. [Releases](https://github.com/veilzon/veilpdf/releases) sayfasından (veya Actions çalışmasının `veilpdf-deb` artifact'ından) `veilpdf_0.1.3_amd64.deb` dosyasını indirin.
+1. [Releases](https://github.com/veilzon/veilpdf/releases) sayfasından (veya Actions çalışmasının `veilpdf-deb` artifact'ından) `veilpdf_0.1.4_amd64.deb` dosyasını indirin.
 2. Kurun:
 
    ```bash
-   sudo apt install ./veilpdf_0.1.3_amd64.deb
+   sudo apt install ./veilpdf_0.1.4_amd64.deb
    ```
 
    veya dosya yöneticisinde çift tıklayıp Pardus Paket Kurucu ile açın.
@@ -88,11 +89,12 @@ cargo build --release --locked
 ./target/release/veilpdf --self-test tests/fixtures/sample.pdf tests/fixtures/heavy.pdf
 xvfb-run -a -s "-screen 0 1366x900x24" env GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
   ./target/release/veilpdf --gui-smoke tests/fixtures/sample.pdf
-./scripts/build-deb.sh             # target/deb/veilpdf_0.1.3_amd64.deb (dpkg-dev gerekir)
+./scripts/build-deb.sh             # target/deb/veilpdf_0.1.4_amd64.deb (dpkg-dev gerekir)
 ```
 
 - `--self-test`: başsız render motoru testi; sayfa/döşeme sürelerini ve en büyük döşeme boyutunu raporlar. `heavy.pdf` 3200×2200 gömülü görsel ve yoğun metin içerir.
 - `--gui-smoke`: pencereyi açar, belgeyi yükler ve ~2,2 saniye sonra çıkar.
+- `scripts/ci-screenshot.sh`: Xvfb + Openbox altında başlık çubuğunun istemci tarafında (CSD) çizildiğini `_MOTIF_WM_HINTS` / `_NET_FRAME_EXTENTS` ile doğrular ve `target/screenshots/viewer.png` + `welcome.png` ekran görüntülerini üretir; CI bunları `veilpdf-screenshots` artifact'ı olarak yükler.
 - Test fixture'ları `scripts/gen_fixtures.py` ile yeniden üretilebilir (`tests/fixtures/sample.pdf`, `tests/fixtures/heavy.pdf`, `tests/fixtures/links_qr.pdf`). `links_qr.pdf` URI linkleri, reddedilmesi gereken `javascript:`/dahili linkleri ve açıklamasız bir QR kodu içerir.
 
 ### GitHub Actions

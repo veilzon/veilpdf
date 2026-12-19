@@ -506,7 +506,7 @@ impl ViewerCore {
 // ---------------------------------------------------------------------------
 
 pub struct UiHandles {
-    pub window: adw::ApplicationWindow,
+    pub window: gtk::ApplicationWindow,
     pub header: adw::HeaderBar,
     pub sidebar_btn: gtk::Button,
     pub stack: gtk::Stack,

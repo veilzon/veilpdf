@@ -26,7 +26,8 @@ jobs:
             build-essential ca-certificates curl pkg-config git file binutils \
             libgtk-4-dev libadwaita-1-dev libglib2.0-dev \
             desktop-file-utils appstream xdg-utils shared-mime-info \
-            xvfb xauth dbus-x11 fonts-dejavu-core python3
+            xvfb xauth dbus-x11 fonts-dejavu-core python3 \
+            openbox xdotool x11-utils imagemagick
 
       - name: Checkout
         uses: actions/checkout@v4
@@ -65,6 +66,18 @@ jobs:
             env GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none NO_AT_BRIDGE=1 \
             ./target/release/veilpdf --gui-smoke tests/fixtures/sample.pdf
 
+      - name: X11 headerbar integration and screenshot test
+        run: |
+          chmod +x scripts/ci-screenshot.sh
+          timeout 60s xvfb-run -a -s "-screen 0 1366x900x24" ./scripts/ci-screenshot.sh
+
+      - name: Upload GUI screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: veilpdf-screenshots
+          path: target/screenshots/*.png
+          if-no-files-found: error
+
       - name: Build Debian package
         run: ./scripts/build-deb.sh | tee target/build-deb.txt
 
@@ -91,6 +104,7 @@ jobs:
             target/build-deb.txt
             target/deb-contents.txt
             target/release/ldd.txt
+            target/screenshot-test.txt
           if-no-files-found: ignore
 
       - name: Publish GitHub Release

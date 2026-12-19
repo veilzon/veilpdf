@@ -44,12 +44,11 @@ impl SidebarUi {
         pages_btn.set_hexpand(true);
         outline_btn.set_hexpand(true);
 
-        let tabs = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        tabs.add_css_class("linked");
+        let tabs = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         tabs.add_css_class("veilpdf-tabs");
         tabs.set_homogeneous(true);
-        tabs.set_margin_top(10);
-        tabs.set_margin_bottom(8);
+        tabs.set_margin_top(12);
+        tabs.set_margin_bottom(10);
         tabs.set_margin_start(12);
         tabs.set_margin_end(12);
         tabs.append(&pages_btn);

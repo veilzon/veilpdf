@@ -58,6 +58,12 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.1.4" date="2026-12-19">
+      <description>
+        <p>Fresh minimal logo and modernized libadwaita styling with adaptive colors for light and dark themes. The header bar is now the real GtkWindow titlebar so Pardus/Cinnamon X11 no longer draws a separate window titlebar; CI verifies the CSD window hints and uploads GUI screenshots.</p>
+        <p xml:lang="tr">Yeni minimal logo ve açık/koyu temaya uyumlu modern libadwaita stilleri. Başlık çubuğu artık gerçek GtkWindow başlık çubuğu olduğundan Pardus/Cinnamon X11 ayrı bir pencere başlığı çizmez; CI CSD ipuçlarını doğrular ve arayüz ekran görüntülerini yükler.</p>
+      </description>
+    </release>
     <release version="0.1.3" date="2026-12-19">
       <description>
         <p>ETAP 23 touchscreen fixes: two-finger pinch zoom now works on GTK 4.8 X11 via a raw touch fallback, documents reopen at the last reading position and zoom, and opening a PDF goes straight to the viewer with a brief loading overlay instead of flashing the welcome screen.</p>

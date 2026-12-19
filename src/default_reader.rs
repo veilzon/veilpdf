@@ -7,7 +7,7 @@
 //! (falling back to `gio mime`).
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 pub const APP_ID: &str = "io.github.veilzon.VeilPdf";
 pub const DESKTOP_ID: &str = "io.github.veilzon.VeilPdf.desktop";
@@ -162,6 +162,23 @@ fn write_icons_to(base: &Path) -> Result<bool, String> {
             .args(["-q", "-t", "-f"])
             .arg(&icons)
             .status();
+        // KDE Plasma caches application icons in ksycoca; rebuild it in the
+        // background so the menu/panel pick up a changed icon without logout.
+        if !cfg!(test) {
+            if let Ok(mut child) = Command::new("kbuildsycoca6")
+                .arg("--noincremental")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                let _ = std::thread::Builder::new()
+                    .name("veilpdf-sycoca".to_string())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
+            }
+        }
     }
     Ok(changed)
 }

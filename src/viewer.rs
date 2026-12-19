@@ -22,6 +22,7 @@ use crate::model::{
     next_zoom_out, page_at_viewport_center, restore_scroll, scroll_for_page, zoom_percent,
     DocumentMeta, Layout, PageBox, ZoomAnchor, ZoomMode, PT_TO_PX,
 };
+use crate::progress::{self, SavedPosition};
 use crate::recent;
 use crate::sidebar::SidebarUi;
 use crate::tiles::{page_px_size, tile_rect, visible_tiles, TileRect, TILE_MARGIN_PX, TILE_PX};
@@ -30,6 +31,7 @@ pub const TILE_CACHE_BYTES: usize = 64 * 1024 * 1024;
 pub const BASE_CACHE_BYTES: usize = 40 * 1024 * 1024;
 pub const THUMB_CACHE_LIMIT: usize = 256;
 const SETTLE_MS: u64 = 140;
+const PROGRESS_SAVE_MS: u64 = 600;
 const HUD_HIDE_SECS: u32 = 3;
 const KINETIC_FRICTION: f32 = 4.6;
 const KINETIC_STOP_SPEED: f32 = 28.0;
@@ -509,6 +511,7 @@ pub struct UiHandles {
     pub sidebar_btn: gtk::Button,
     pub stack: gtk::Stack,
     pub loader_spinner: gtk::Spinner,
+    pub loader_overlay: gtk::Box,
     pub canvas: DocumentCanvas,
     pub sidebar_revealer: gtk::Revealer,
     pub sidebar_sep: gtk::Separator,
@@ -581,6 +584,16 @@ fn now_secs() -> f64 {
     glib::monotonic_time() as f64 / 1_000_000.0
 }
 
+/// Chooses the stack page while a document is loading or open: never flash
+/// the welcome screen during an open operation.
+pub fn stack_page_for(has_doc: bool, loading: bool) -> &'static str {
+    if has_doc || loading {
+        "viewer"
+    } else {
+        "welcome"
+    }
+}
+
 pub fn texture_from_rendered(image: Rendered) -> (gdk::Texture, usize) {
     let bytes_len = image.width as usize * image.height as usize * 4;
     let bytes = glib::Bytes::from_owned(image.bgra);
@@ -614,6 +627,7 @@ pub struct Viewer {
     redraw_page: Cell<Option<usize>>,
     hover_clickable: Cell<bool>,
     tap_moved: Cell<bool>,
+    progress_token: Cell<u64>,
 }
 
 impl Viewer {
@@ -638,6 +652,7 @@ impl Viewer {
             redraw_page: Cell::new(None),
             hover_clickable: Cell::new(false),
             tap_moved: Cell::new(false),
+            progress_token: Cell::new(0),
         });
 
         viewer.ui.canvas.set_viewer(Rc::downgrade(&viewer));
@@ -663,11 +678,76 @@ impl Viewer {
             }
         });
 
+        // Persist the reading position once more when the window closes.
+        let weak = Rc::downgrade(&viewer);
+        viewer.ui.window.connect_close_request(move |_| {
+            if let Some(v) = weak.upgrade() {
+                v.flush_progress();
+            }
+            glib::Propagation::Proceed
+        });
+
         viewer
     }
 
     pub fn toast(&self, message: &str) {
         self.ui.toast(message);
+    }
+
+    // ----- Reading position --------------------------------------------------
+
+    fn capture_progress(&self) -> Option<(PathBuf, SavedPosition)> {
+        let core = self.core.borrow();
+        let doc = core.doc.as_ref()?;
+        let anchor = capture_anchor(
+            &doc.layout,
+            core.scroll_x + core.view_w * 0.5,
+            core.scroll_y + core.view_h * 0.5,
+            core.view_w,
+            core.view_h,
+            core.scroll_y,
+        )?;
+        let zoom = match core.zoom_mode {
+            ZoomMode::Custom(_) => ZoomMode::Custom(core.zoom),
+            other => other,
+        };
+        Some((
+            doc.path.clone(),
+            SavedPosition {
+                page: anchor.page,
+                fx: anchor.fx,
+                fy: anchor.fy,
+                zoom,
+            },
+        ))
+    }
+
+    fn save_progress_now(&self) {
+        if let Some((path, position)) = self.capture_progress() {
+            progress::save_for(&path, &position);
+        }
+    }
+
+    fn schedule_progress_save(self: &Rc<Self>) {
+        let token = self.progress_token.get().wrapping_add(1);
+        self.progress_token.set(token);
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(Duration::from_millis(PROGRESS_SAVE_MS), move || {
+            let Some(viewer) = weak.upgrade() else {
+                return;
+            };
+            if viewer.progress_token.get() != token {
+                return;
+            }
+            viewer.save_progress_now();
+        });
+    }
+
+    /// Cancels any pending debounce and writes the current position immediately.
+    pub fn flush_progress(self: &Rc<Self>) {
+        self.progress_token
+            .set(self.progress_token.get().wrapping_add(1));
+        self.save_progress_now();
     }
 
     // ----- Opening documents -------------------------------------------------
@@ -678,6 +758,7 @@ impl Viewer {
             self.toast("Dosya bulunamadı.");
             return;
         }
+        self.flush_progress();
         self.stop_animation();
         self.drag.set(None);
         self.pinch.set(None);
@@ -719,7 +800,7 @@ impl Viewer {
     fn handle_event(self: &Rc<Self>, event: Event) {
         match event {
             Event::Opened { generation, meta } => {
-                let (path, zoom, meta_clone) = {
+                let (path, meta_clone) = {
                     let mut core = self.core.borrow_mut();
                     if generation != core.generation || core.pending_path.is_none() {
                         return;
@@ -728,23 +809,24 @@ impl Viewer {
                         return;
                     };
                     core.loading = false;
-                    let zoom =
-                        compute_fit_zoom(ZoomMode::FitWidth, &meta.pages, core.view_w, core.view_h);
-                    core.zoom = zoom;
-                    core.zoom_mode = ZoomMode::FitWidth;
-                    let layout = build_layout(&meta.pages, zoom, core.view_w, core.view_h);
-                    core.scroll_x = 0.0;
-                    core.scroll_y = 0.0;
-                    core.current_page = 0;
+                    let saved = progress::load_for(&path, meta.pages.len());
+                    let initial =
+                        progress::initial_view(&meta, core.view_w, core.view_h, saved.as_ref());
+                    core.zoom = initial.zoom;
+                    core.zoom_mode = initial.zoom_mode;
+                    core.scroll_x = initial.scroll_x;
+                    core.scroll_y = initial.scroll_y;
+                    core.current_page = initial.current_page;
                     core.qr_cache.clear();
                     core.doc = Some(ActiveDoc {
                         path: path.clone(),
                         meta: meta.clone(),
-                        layout,
+                        layout: initial.layout,
                     });
-                    (path, zoom, meta)
+                    (path, meta)
                 };
-                let _ = zoom;
+                self.progress_token
+                    .set(self.progress_token.get().wrapping_add(1));
                 recent::add(&path);
                 self.ui.stack.set_visible_child_name("viewer");
                 self.ui.sidebar.populate(&meta_clone, &Rc::downgrade(self));
@@ -891,6 +973,7 @@ impl Viewer {
         self.sync_indicators();
         self.plan_jobs();
         self.ui.canvas.queue_draw();
+        self.schedule_progress_save();
     }
 
     pub fn zoom_in(self: &Rc<Self>) {
@@ -962,6 +1045,7 @@ impl Viewer {
         self.plan_jobs();
         self.ui.canvas.queue_draw();
         self.refresh_hover_cursor();
+        self.schedule_progress_save();
     }
 
     pub fn jump_to_page(self: &Rc<Self>, page: usize) {
@@ -1071,6 +1155,7 @@ impl Viewer {
         if was {
             self.plan_jobs();
             self.refresh_hover_cursor();
+            self.schedule_progress_save();
         }
     }
 
@@ -1662,6 +1747,7 @@ impl Viewer {
                 .doc
                 .as_ref()
                 .and_then(|d| d.path.file_name())
+                .or_else(|| core.pending_path.as_ref().and_then(|p| p.file_name()))
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "VeilPDF".to_string());
             let page = core.current_page + 1;
@@ -1679,9 +1765,19 @@ impl Viewer {
 
         self.ui.loader_spinner.set_spinning(loading);
         self.ui.loader_spinner.set_visible(loading);
+        self.ui.loader_overlay.set_visible(loading);
+        if loading {
+            self.ui
+                .stack
+                .set_transition_type(gtk::StackTransitionType::None);
+        } else {
+            self.ui
+                .stack
+                .set_transition_type(gtk::StackTransitionType::Crossfade);
+        }
         self.ui
             .stack
-            .set_visible_child_name(if has_doc { "viewer" } else { "welcome" });
+            .set_visible_child_name(stack_page_for(has_doc, loading));
         self.ui.title_label.set_label(&title);
         self.ui
             .window
@@ -2013,6 +2109,14 @@ mod tests {
             scroll_x: 0.0,
             scroll_y,
         }
+    }
+
+    #[test]
+    fn stack_page_never_shows_welcome_while_loading_or_open() {
+        assert_eq!(stack_page_for(false, true), "viewer");
+        assert_eq!(stack_page_for(false, false), "welcome");
+        assert_eq!(stack_page_for(true, false), "viewer");
+        assert_eq!(stack_page_for(true, true), "viewer");
     }
 
     #[test]

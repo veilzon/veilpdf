@@ -9,7 +9,22 @@ use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{gdk, graphene};
 
+use crate::gestures::{TouchAction, TouchPinchTracker};
 use crate::viewer::Viewer;
+
+/// Converts a raw GdkEvent position (surface coordinates) into canvas-local CSS
+/// pixels. Legacy controllers do not get the translated widget coordinates
+/// that gesture controllers receive in their signals.
+fn event_canvas_position(
+    controller: &gtk::EventControllerLegacy,
+    event: &gdk::Event,
+) -> Option<(f64, f64)> {
+    let canvas = controller.widget()?;
+    let (x, y) = event.position()?;
+    let root = canvas.root()?;
+    let origin = canvas.compute_point(&root, &graphene::Point::new(0.0, 0.0))?;
+    Some((x - origin.x() as f64, y - origin.y() as f64))
+}
 
 mod imp {
     use super::*;
@@ -125,6 +140,89 @@ impl DocumentCanvas {
     fn setup_controllers(&self) {
         self.set_cursor_from_name(Some("grab"));
 
+        let raw_pinch_active = Rc::new(Cell::new(false));
+        let native_pinch_active = Rc::new(Cell::new(false));
+        let touch_debug = std::env::var_os("VEILPDF_TOUCH_DEBUG").is_some();
+
+        // GTK 4.8 X11 reports touchscreens under the virtual core pointer
+        // (source MOUSE), so GtkGestureZoom never recognizes them there. Raw
+        // GDK touch events still reach a legacy controller; feed them into a
+        // small pure pinch tracker as a fallback. Native gesture handling is
+        // kept for touchpads and fixed GTK builds.
+        let legacy = gtk::EventControllerLegacy::new();
+        legacy.set_propagation_phase(gtk::PropagationPhase::Capture);
+        {
+            let weak = self.downgrade();
+            let tracker = RefCell::new(TouchPinchTracker::<gdk::EventSequence>::new());
+            let raw_active = raw_pinch_active.clone();
+            legacy.connect_event(move |controller, event| {
+                let event_type = event.event_type();
+                if !matches!(
+                    event_type,
+                    gdk::EventType::TouchBegin
+                        | gdk::EventType::TouchUpdate
+                        | gdk::EventType::TouchEnd
+                        | gdk::EventType::TouchCancel
+                ) {
+                    return glib::Propagation::Proceed;
+                }
+                let source = event.device().map(|device| device.source());
+                if source == Some(gdk::InputSource::Touchscreen) {
+                    return glib::Propagation::Proceed;
+                }
+                let sequence = event.event_sequence();
+                let action = {
+                    let mut tracker = tracker.borrow_mut();
+                    match event_type {
+                        gdk::EventType::TouchBegin => {
+                            if let Some((x, y)) = event_canvas_position(controller, event) {
+                                tracker.touch_begin(sequence.clone(), x, y)
+                            } else {
+                                None
+                            }
+                        }
+                        gdk::EventType::TouchUpdate => {
+                            if let Some((x, y)) = event_canvas_position(controller, event) {
+                                tracker.touch_update(sequence.clone(), x, y)
+                            } else {
+                                None
+                            }
+                        }
+                        gdk::EventType::TouchEnd => tracker.touch_end(sequence.clone()),
+                        gdk::EventType::TouchCancel => tracker.cancel_all(),
+                        _ => None,
+                    }
+                };
+                if touch_debug {
+                    eprintln!(
+                        "[veilpdf][touch] {:?} source={:?} seq={sequence:?} action={action:?}",
+                        event_type, source
+                    );
+                }
+                let Some(action) = action else {
+                    return glib::Propagation::Proceed;
+                };
+                let Some(viewer) = weak.upgrade().and_then(|c| c.viewer_upgrade()) else {
+                    return glib::Propagation::Proceed;
+                };
+                match action {
+                    TouchAction::Begin => {
+                        raw_active.set(true);
+                        viewer.on_pinch_begin();
+                    }
+                    TouchAction::Scale { scale, focal } => {
+                        viewer.on_pinch_scale(scale, focal);
+                    }
+                    TouchAction::End => {
+                        raw_active.set(false);
+                        viewer.on_pinch_end();
+                    }
+                }
+                glib::Propagation::Proceed
+            });
+        }
+        self.add_controller(legacy);
+
         let drag = gtk::GestureDrag::new();
         {
             let weak = self.downgrade();
@@ -155,7 +253,16 @@ impl DocumentCanvas {
         let pinch = gtk::GestureZoom::new();
         {
             let weak = self.downgrade();
+            let raw_active = raw_pinch_active.clone();
+            let native_active = native_pinch_active.clone();
             pinch.connect_begin(move |_, _seq| {
+                if raw_active.get() {
+                    return;
+                }
+                native_active.set(true);
+                if touch_debug {
+                    eprintln!("[veilpdf][touch] native pinch begin");
+                }
                 if let Some(viewer) = weak.upgrade().and_then(|c| c.viewer_upgrade()) {
                     viewer.on_pinch_begin();
                 }
@@ -163,7 +270,12 @@ impl DocumentCanvas {
         }
         {
             let weak = self.downgrade();
+            let raw_active = raw_pinch_active.clone();
+            let native_active = native_pinch_active.clone();
             pinch.connect_scale_changed(move |gesture, scale| {
+                if raw_active.get() || !native_active.get() {
+                    return;
+                }
                 let canvas_weak = weak.clone();
                 let focal = gesture.bounding_box_center().unwrap_or_else(|| {
                     if let Some(canvas) = canvas_weak.upgrade() {
@@ -175,6 +287,9 @@ impl DocumentCanvas {
                         (0.0, 0.0)
                     }
                 });
+                if touch_debug {
+                    eprintln!("[veilpdf][touch] native pinch scale={scale:.3} focal={focal:?}");
+                }
                 if let Some(viewer) = weak.upgrade().and_then(|c| c.viewer_upgrade()) {
                     viewer.on_pinch_scale(scale, focal);
                 }
@@ -182,7 +297,15 @@ impl DocumentCanvas {
         }
         {
             let weak = self.downgrade();
+            let raw_active = raw_pinch_active.clone();
+            let native_active = native_pinch_active.clone();
             pinch.connect_end(move |_, _seq| {
+                if raw_active.get() || !native_active.replace(false) {
+                    return;
+                }
+                if touch_debug {
+                    eprintln!("[veilpdf][touch] native pinch end");
+                }
                 if let Some(viewer) = weak.upgrade().and_then(|c| c.viewer_upgrade()) {
                     viewer.on_pinch_end();
                 }

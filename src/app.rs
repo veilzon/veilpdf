@@ -130,6 +130,7 @@ fn install_css() {
         .veilpdf-hud-page { min-width: 68px; }
         .veilpdf-hud-zoom { min-width: 46px; }
         .veilpdf-hud-sep { background-color: alpha(white, 0.20); min-width: 1px; margin: 8px 3px; }
+        .veilpdf-loading { padding: 16px 22px; border-radius: 16px; background-color: alpha(@window_bg_color, 0.88); box-shadow: 0 2px 8px alpha(black, 0.18); font-weight: 600; }
         .veilpdf-welcome-title { font-weight: 800; }
         .veilpdf-welcome-subtitle { font-size: 1.05rem; opacity: 0.72; }
         .veilpdf-welcome-open { min-height: 52px; min-width: 250px; font-size: 1.05rem; font-weight: 700; border-radius: 999px; padding: 0 28px; }
@@ -383,7 +384,7 @@ fn build_hud(
     )
 }
 
-fn present_window(app: &adw::Application, state: &Rc<AppState>) {
+fn present_window(app: &adw::Application, state: &Rc<AppState>, start_in_viewer: bool) {
     if let Some(window) = state.window.borrow().as_ref() {
         window.present();
         return;
@@ -606,10 +607,23 @@ fn present_window(app: &adw::Application, state: &Rc<AppState>) {
     let hud_exit_btn = hud_exit_btn;
     let _ = (&hud_zoom_out_btn, &hud_zoom_in_btn, &hud_exit_btn);
 
+    let loader_spinner = gtk::Spinner::new();
+    loader_spinner.set_visible(false);
+    loader_spinner.set_tooltip_text(Some("Belge açılıyor…"));
+    let loader_overlay = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    loader_overlay.add_css_class("veilpdf-loading");
+    loader_overlay.set_halign(gtk::Align::Center);
+    loader_overlay.set_valign(gtk::Align::Center);
+    loader_overlay.set_can_target(false);
+    loader_overlay.set_visible(false);
+    loader_overlay.append(&loader_spinner);
+    loader_overlay.append(&gtk::Label::new(Some("Belge açılıyor…")));
+
     let canvas_overlay = gtk::Overlay::new();
     canvas_overlay.set_child(Some(&canvas));
     canvas_overlay.add_overlay(&scrollbar);
     canvas_overlay.add_overlay(&hud_revealer);
+    canvas_overlay.add_overlay(&loader_overlay);
     canvas_overlay.set_vexpand(true);
     canvas_overlay.set_hexpand(true);
 
@@ -812,7 +826,7 @@ fn present_window(app: &adw::Application, state: &Rc<AppState>) {
     stack.set_hexpand(true);
     stack.add_named(&welcome_scroll, Some("welcome"));
     stack.add_named(&viewer_row, Some("viewer"));
-    stack.set_visible_child_name("welcome");
+    stack.set_visible_child_name(if start_in_viewer { "viewer" } else { "welcome" });
 
     let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
     body.set_vexpand(true);
@@ -825,10 +839,6 @@ fn present_window(app: &adw::Application, state: &Rc<AppState>) {
     toast_overlay.set_vexpand(true);
     toast_overlay.set_hexpand(true);
     *state.toast_overlay.borrow_mut() = Some(toast_overlay.clone());
-
-    let loader_spinner = gtk::Spinner::new();
-    loader_spinner.set_visible(false);
-    loader_spinner.set_tooltip_text(Some("Belge açılıyor…"));
 
     // AdwApplicationWindow does not accept set_titlebar(); in libadwaita 1.2 the
     // AdwHeaderBar lives at the top of the window content instead.
@@ -843,6 +853,7 @@ fn present_window(app: &adw::Application, state: &Rc<AppState>) {
         sidebar_btn: sidebar_btn.clone(),
         stack,
         loader_spinner,
+        loader_overlay,
         canvas,
         sidebar_revealer,
         sidebar_sep,
@@ -879,6 +890,9 @@ fn present_window(app: &adw::Application, state: &Rc<AppState>) {
     *slot.borrow_mut() = Rc::downgrade(&viewer);
     *state.viewer.borrow_mut() = Some(viewer.clone());
     *state.window.borrow_mut() = Some(window.clone());
+    if start_in_viewer {
+        viewer.core.borrow_mut().loading = true;
+    }
     viewer.sync_ui();
     viewer.sync_scrollbar();
 
@@ -1066,7 +1080,7 @@ fn show_shortcuts(state: &Rc<AppState>) {
                 Ctrl+1 — %100\n\
                 Ctrl+tekerlek — İmlecin olduğu yere yakınlaştır\n\
                 Tekerlek / tek parmak sürükleme — Sayfayı kaydır\n\
-                İki parmak — Yakınlaştır (dokunmatik destekliyorsa)\n\
+                İki parmak — Yakınlaştır\n\
                 PageDown / PageUp veya Boşluk — Sonraki / önceki sayfa\n\
                 Ok tuşları — Kaydır / sayfa değiştir\n\
                 Home / End — İlk / son sayfa\n\
@@ -1130,14 +1144,15 @@ pub fn run(open_paths: Vec<PathBuf>, smoke: bool) -> glib::ExitCode {
     {
         let st = state.clone();
         app.connect_activate(move |app| {
-            present_window(app, &st);
+            present_window(app, &st, false);
         });
     }
     {
         let st = state.clone();
         app.connect_open(move |app, files, _hint| {
-            present_window(app, &st);
-            if let Some(path) = files.iter().filter_map(|f| f.path()).next() {
+            let path = files.iter().filter_map(|f| f.path()).next();
+            present_window(app, &st, path.is_some());
+            if let Some(path) = path {
                 if let Some(viewer) = st.viewer.borrow().as_ref() {
                     viewer.open_document(path);
                 }

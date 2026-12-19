@@ -58,6 +58,12 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.1.3" date="2026-12-19">
+      <description>
+        <p>ETAP 23 touchscreen fixes: two-finger pinch zoom now works on GTK 4.8 X11 via a raw touch fallback, documents reopen at the last reading position and zoom, and opening a PDF goes straight to the viewer with a brief loading overlay instead of flashing the welcome screen.</p>
+        <p xml:lang="tr">ETAP 23 dokunmatik düzeltmeleri: GTK 4.8 X11'de ham dokunma yedeğiyle iki parmak pinch zoom çalışır, belgeler son okuma konumu ve zoom ile açılır, PDF açılırken karşılama ekranı yerine kısa yükleme katmanıyla doğrudan görüntüleyiciye geçilir.</p>
+      </description>
+    </release>
     <release version="0.1.2" date="2026-12-16">
       <description>
         <p>Clickable links and QR codes: URI link annotations and QR codes inside pages open in the default browser with a stationary tap or click, while dragging still scrolls. Unannotated QR images are scanned from a small crop around the tap with bundled pure-Rust rqrr; only http, https and mailto URLs are allowed.</p>

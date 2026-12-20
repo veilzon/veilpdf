@@ -826,6 +826,13 @@ impl Viewer {
         self.ui.toast(message);
     }
 
+    /// Returns a cached thumbnail texture for `page`, if it is still in the
+    /// byte-budgeted thumbnail cache. Used when virtualized sidebar rows bind.
+    pub fn cached_thumbnail(&self, page: usize) -> Option<gdk::Texture> {
+        let core = self.core.borrow();
+        core.thumbs.get(&page).map(|(texture, _)| texture.clone())
+    }
+
     // ----- Reading position --------------------------------------------------
 
     fn capture_progress(&self) -> Option<(PathBuf, SavedPosition)> {

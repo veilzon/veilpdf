@@ -1,6 +1,7 @@
-//! Okular-style left sidebar: page thumbnails and document outline.
+//! Okular-style left sidebar: virtualized page thumbnails and document outline.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 use gtk::prelude::*;
@@ -29,22 +30,57 @@ fn thumbnail_label(page0: usize, book_map: Option<BookMap>) -> String {
     }
 }
 
-struct ThumbRow {
-    row: gtk::ListBoxRow,
+#[derive(Clone, Debug, PartialEq)]
+struct OutlineRowData {
+    title: String,
+    depth: u32,
+    page: Option<usize>,
+    placeholder: bool,
+}
+
+fn outline_rows_for(meta: &DocumentMeta) -> Vec<OutlineRowData> {
+    if meta.outline.is_empty() {
+        return vec![OutlineRowData {
+            title: "Bu belgede içindekiler yok.".to_string(),
+            depth: 0,
+            page: None,
+            placeholder: true,
+        }];
+    }
+    meta.outline
+        .iter()
+        .map(|entry| OutlineRowData {
+            title: entry.title.clone(),
+            depth: entry.depth,
+            page: entry.page,
+            placeholder: false,
+        })
+        .collect()
+}
+
+fn replace_strings(model: &gtk::StringList, values: &[String]) {
+    let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+    model.splice(0, model.n_items(), &refs);
+}
+
+struct BoundThumb {
+    row: gtk::Box,
+    content: gtk::Box,
     picture: gtk::Picture,
     label: gtk::Label,
-    content: gtk::Box,
 }
 
 pub struct SidebarUi {
     pub root: gtk::Box,
     pub stack: gtk::Stack,
-    thumb_list: gtk::ListBox,
-    outline_list: gtk::ListBox,
+    thumb_model: RefCell<gtk::StringList>,
+    outline_model: RefCell<gtk::StringList>,
     thumb_scroll: gtk::ScrolledWindow,
     thumb_adj: gtk::Adjustment,
-    rows: RefCell<Vec<ThumbRow>>,
-    outline_pages: Rc<RefCell<Vec<Option<usize>>>>,
+    thumb_labels: Rc<RefCell<Vec<String>>>,
+    thumb_bound: Rc<RefCell<HashMap<usize, BoundThumb>>>,
+    outline_rows: Rc<RefCell<Vec<OutlineRowData>>>,
+    current_pos: Rc<Cell<Option<usize>>>,
     viewer: Rc<RefCell<Weak<Viewer>>>,
     last_current: Cell<Option<usize>>,
 }
@@ -79,30 +115,257 @@ impl SidebarUi {
         stack.set_transition_type(gtk::StackTransitionType::None);
         root.append(&stack);
 
-        // Pages tab
-        let thumb_list = gtk::ListBox::new();
-        thumb_list.set_selection_mode(gtk::SelectionMode::None);
-        thumb_list.add_css_class("veilpdf-thumb-list");
-        thumb_list.set_valign(gtk::Align::Start);
+        let viewer: Rc<RefCell<Weak<Viewer>>> = Rc::new(RefCell::new(Weak::new()));
+        let thumb_labels: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let thumb_bound: Rc<RefCell<HashMap<usize, BoundThumb>>> =
+            Rc::new(RefCell::new(HashMap::new()));
+        let outline_rows: Rc<RefCell<Vec<OutlineRowData>>> = Rc::new(RefCell::new(Vec::new()));
+        let current_pos: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
+
+        // Virtualized pages tab: only visible rows (plus GTK's small pool) exist.
+        let thumb_model = gtk::StringList::new(&[] as &[&str]);
+        let thumb_factory = gtk::SignalListItemFactory::new();
+        thumb_factory.connect_setup(|_, item| {
+            let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+                return;
+            };
+            let row = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            row.add_css_class("veilpdf-thumb-row");
+            row.set_size_request(-1, THUMB_ROW_HEIGHT);
+
+            let content = gtk::Box::new(gtk::Orientation::Vertical, 5);
+            content.set_halign(gtk::Align::Center);
+            content.set_valign(gtk::Align::Center);
+            content.add_css_class("veilpdf-thumb-content");
+
+            let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            frame.set_size_request(132, 168);
+            frame.set_halign(gtk::Align::Center);
+            frame.add_css_class("veilpdf-thumb-frame");
+            frame.set_overflow(gtk::Overflow::Hidden);
+
+            let picture = gtk::Picture::new();
+            picture.set_content_fit(gtk::ContentFit::Contain);
+            picture.set_hexpand(true);
+            picture.set_vexpand(true);
+            frame.append(&picture);
+
+            let label = gtk::Label::new(None);
+            label.add_css_class("veilpdf-thumb-label");
+            label.set_halign(gtk::Align::Center);
+
+            content.append(&frame);
+            content.append(&label);
+            row.append(&content);
+            item.set_child(Some(&row));
+        });
+        {
+            let thumb_labels = thumb_labels.clone();
+            let thumb_bound = thumb_bound.clone();
+            let current_pos = current_pos.clone();
+            let viewer = viewer.clone();
+            thumb_factory.connect_bind(move |_, item| {
+                let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+                    return;
+                };
+                let pos = item.position() as usize;
+                let Some(child) = item.child() else {
+                    return;
+                };
+                let Ok(row) = child.downcast::<gtk::Box>() else {
+                    return;
+                };
+                let Some(content_w) = row.first_child() else {
+                    return;
+                };
+                let Ok(content) = content_w.downcast::<gtk::Box>() else {
+                    return;
+                };
+                let Some(frame_w) = content.first_child() else {
+                    return;
+                };
+                let Ok(frame) = frame_w.downcast::<gtk::Box>() else {
+                    return;
+                };
+                let Some(picture_w) = frame.first_child() else {
+                    return;
+                };
+                let Ok(picture) = picture_w.downcast::<gtk::Picture>() else {
+                    return;
+                };
+                let Some(label_w) = frame.next_sibling() else {
+                    return;
+                };
+                let Ok(label) = label_w.downcast::<gtk::Label>() else {
+                    return;
+                };
+                let text = thumb_labels.borrow().get(pos).cloned().unwrap_or_default();
+                label.set_text(&text);
+                if current_pos.get() == Some(pos) {
+                    row.add_css_class("veilpdf-current");
+                    content.add_css_class("veilpdf-current");
+                } else {
+                    row.remove_css_class("veilpdf-current");
+                    content.remove_css_class("veilpdf-current");
+                }
+                let cached = viewer
+                    .borrow()
+                    .upgrade()
+                    .and_then(|v| v.cached_thumbnail(pos));
+                match cached {
+                    Some(texture) => picture.set_paintable(Some(&texture)),
+                    None => picture.set_paintable(None::<&gtk::gdk::Texture>),
+                }
+                item.set_activatable(true);
+                thumb_bound.borrow_mut().insert(
+                    pos,
+                    BoundThumb {
+                        row,
+                        content,
+                        picture,
+                        label,
+                    },
+                );
+            });
+        }
+        {
+            let thumb_bound = thumb_bound.clone();
+            thumb_factory.connect_unbind(move |_, item| {
+                let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+                    return;
+                };
+                let Some(child) = item.child() else {
+                    return;
+                };
+                let Ok(row) = child.downcast::<gtk::Box>() else {
+                    return;
+                };
+                let mut map = thumb_bound.borrow_mut();
+                let key = map
+                    .iter()
+                    .find_map(|(pos, bound)| (bound.row == row).then_some(*pos));
+                if let Some(key) = key {
+                    if let Some(bound) = map.remove(&key) {
+                        bound.picture.set_paintable(None::<&gtk::gdk::Texture>);
+                    }
+                }
+            });
+        }
+        let thumb_view = gtk::ListView::new(
+            Some(gtk::NoSelection::new(Some(thumb_model.clone()))),
+            Some(thumb_factory),
+        );
+        thumb_view.add_css_class("veilpdf-thumb-list");
+        thumb_view.set_hexpand(true);
+        thumb_view.set_vexpand(true);
+        thumb_view.set_single_click_activate(true);
+        {
+            let viewer = viewer.clone();
+            thumb_view.connect_activate(move |_, position| {
+                if let Some(v) = viewer.borrow().upgrade() {
+                    v.jump_to_page(position as usize);
+                }
+            });
+        }
 
         let thumb_scroll = gtk::ScrolledWindow::new();
         thumb_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
         thumb_scroll.set_vexpand(true);
         thumb_scroll.set_hexpand(true);
-        thumb_scroll.set_child(Some(&thumb_list));
+        thumb_scroll.set_child(Some(&thumb_view));
         let thumb_adj = thumb_scroll.vadjustment();
+        {
+            let viewer = viewer.clone();
+            thumb_adj.connect_value_changed(move |_| {
+                if let Some(v) = viewer.borrow().upgrade() {
+                    v.refresh_thumb_requests();
+                }
+            });
+        }
 
-        // Outline tab
-        let outline_list = gtk::ListBox::new();
-        outline_list.set_selection_mode(gtk::SelectionMode::None);
-        outline_list.add_css_class("veilpdf-outline-list");
-        outline_list.set_valign(gtk::Align::Start);
-
+        // Virtualized outline tab.
+        let outline_model = gtk::StringList::new(&[] as &[&str]);
+        let outline_factory = gtk::SignalListItemFactory::new();
+        outline_factory.connect_setup(|_, item| {
+            let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+                return;
+            };
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            row.add_css_class("veilpdf-outline-row");
+            let label = gtk::Label::new(None);
+            label.set_xalign(0.0);
+            label.set_wrap(true);
+            label.set_wrap_mode(pango::WrapMode::WordChar);
+            row.append(&label);
+            item.set_child(Some(&row));
+        });
+        {
+            let outline_rows = outline_rows.clone();
+            outline_factory.connect_bind(move |_, item| {
+                let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+                    return;
+                };
+                let pos = item.position() as usize;
+                let Some(child) = item.child() else {
+                    return;
+                };
+                let Ok(row) = child.downcast::<gtk::Box>() else {
+                    return;
+                };
+                let Some(label_w) = row.first_child() else {
+                    return;
+                };
+                let Ok(label) = label_w.downcast::<gtk::Label>() else {
+                    return;
+                };
+                let data = outline_rows.borrow().get(pos).cloned();
+                let Some(data) = data else {
+                    item.set_activatable(false);
+                    return;
+                };
+                label.set_text(&data.title);
+                item.set_activatable(data.page.is_some());
+                if data.placeholder {
+                    label.add_css_class("dim-label");
+                    label.set_margin_start(14);
+                    label.set_margin_end(14);
+                    label.set_margin_top(14);
+                    label.set_margin_bottom(14);
+                } else {
+                    label.remove_css_class("dim-label");
+                    label.set_margin_start(14 + (data.depth.min(8) as i32) * 16);
+                    label.set_margin_end(12);
+                    label.set_margin_top(10);
+                    label.set_margin_bottom(10);
+                }
+            });
+        }
+        let outline_view = gtk::ListView::new(
+            Some(gtk::NoSelection::new(Some(outline_model.clone()))),
+            Some(outline_factory),
+        );
+        outline_view.add_css_class("veilpdf-outline-list");
+        outline_view.set_hexpand(true);
+        outline_view.set_vexpand(true);
+        outline_view.set_single_click_activate(true);
+        {
+            let viewer = viewer.clone();
+            let outline_rows = outline_rows.clone();
+            outline_view.connect_activate(move |_, position| {
+                let page = outline_rows
+                    .borrow()
+                    .get(position as usize)
+                    .and_then(|row| row.page);
+                if let (Some(page), Some(v)) = (page, viewer.borrow().upgrade()) {
+                    v.jump_to_page(page);
+                }
+            });
+        }
         let outline_scroll = gtk::ScrolledWindow::new();
         outline_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
         outline_scroll.set_vexpand(true);
         outline_scroll.set_hexpand(true);
-        outline_scroll.set_child(Some(&outline_list));
+        outline_scroll.set_child(Some(&outline_view));
 
         stack.add_named(&thumb_scroll, Some("pages"));
         stack.add_named(&outline_scroll, Some("outline"));
@@ -125,197 +388,109 @@ impl SidebarUi {
             });
         }
 
-        let viewer: Rc<RefCell<Weak<Viewer>>> = Rc::new(RefCell::new(Weak::new()));
-
-        {
-            let viewer = viewer.clone();
-            thumb_list.connect_row_activated(move |_, row| {
-                if let Some(v) = viewer.borrow().upgrade() {
-                    v.jump_to_page(row.index().max(0) as usize);
-                }
-            });
-        }
-
-        let outline_pages: Rc<RefCell<Vec<Option<usize>>>> = Rc::new(RefCell::new(Vec::new()));
-        {
-            let viewer = viewer.clone();
-            let pages = outline_pages.clone();
-            outline_list.connect_row_activated(move |_, row| {
-                let page = pages
-                    .borrow()
-                    .get(row.index().max(0) as usize)
-                    .copied()
-                    .flatten();
-                if let (Some(page), Some(v)) = (page, viewer.borrow().upgrade()) {
-                    v.jump_to_page(page);
-                }
-            });
-        }
-
-        {
-            let viewer = viewer.clone();
-            thumb_adj.connect_value_changed(move |_| {
-                if let Some(v) = viewer.borrow().upgrade() {
-                    v.refresh_thumb_requests();
-                }
-            });
-        }
-
-        // Reset to pages tab whenever a new document is populated.
-        let pages_btn_reset = pages_btn.clone();
-        let _ = pages_btn_reset;
-
         Self {
             root,
             stack,
-            thumb_list,
-            outline_list,
+            thumb_model: RefCell::new(thumb_model),
+            outline_model: RefCell::new(outline_model),
             thumb_scroll,
             thumb_adj,
-            rows: RefCell::new(Vec::new()),
-            outline_pages,
+            thumb_labels,
+            thumb_bound,
+            outline_rows,
+            current_pos,
             viewer,
             last_current: Cell::new(None),
         }
     }
 
-    fn clear_list(list: &gtk::ListBox) {
-        while let Some(child) = list.first_child() {
-            list.remove(&child);
-        }
-    }
-
     pub fn clear(&self) {
-        Self::clear_list(&self.thumb_list);
-        Self::clear_list(&self.outline_list);
-        self.rows.borrow_mut().clear();
-        self.outline_pages.borrow_mut().clear();
+        for bound in self.thumb_bound.borrow().values() {
+            bound.picture.set_paintable(None::<&gtk::gdk::Texture>);
+            bound.label.set_text("");
+        }
+        self.thumb_bound.borrow_mut().clear();
+        self.thumb_labels.borrow_mut().clear();
+        self.outline_rows.borrow_mut().clear();
+        replace_strings(&self.thumb_model.borrow(), &[]);
+        replace_strings(&self.outline_model.borrow(), &[]);
+        self.current_pos.set(None);
         self.last_current.set(None);
         self.viewer.replace(Weak::new());
     }
 
     pub fn populate(&self, meta: &DocumentMeta, viewer: &Weak<Viewer>) {
-        Self::clear_list(&self.thumb_list);
-        Self::clear_list(&self.outline_list);
-        let mut rows = Vec::new();
-        let row_count = meta.pages.len().min(MAX_THUMB_ROWS);
-
-        for i in 0..row_count {
-            let row = gtk::ListBoxRow::new();
-            row.set_activatable(true);
-            row.set_size_request(-1, THUMB_ROW_HEIGHT);
-            row.add_css_class("veilpdf-thumb-row");
-
-            let vbox = gtk::Box::new(gtk::Orientation::Vertical, 5);
-            vbox.set_halign(gtk::Align::Center);
-            vbox.set_valign(gtk::Align::Center);
-            vbox.add_css_class("veilpdf-thumb-content");
-
-            let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            frame.set_size_request(132, 168);
-            frame.set_halign(gtk::Align::Center);
-            frame.add_css_class("veilpdf-thumb-frame");
-            frame.set_overflow(gtk::Overflow::Hidden);
-
-            let picture = gtk::Picture::new();
-            picture.set_content_fit(gtk::ContentFit::Contain);
-            picture.set_hexpand(true);
-            picture.set_vexpand(true);
-            frame.append(&picture);
-
-            let label = gtk::Label::new(Some(&thumbnail_label(i, meta.book_map)));
-            label.add_css_class("veilpdf-thumb-label");
-            label.set_halign(gtk::Align::Center);
-
-            vbox.append(&frame);
-            vbox.append(&label);
-            row.set_child(Some(&vbox));
-            self.thumb_list.append(&row);
-
-            rows.push(ThumbRow {
-                row,
-                picture,
-                label,
-                content: vbox,
-            });
-        }
-
-        self.rows.replace(rows);
-        self.last_current.set(None);
-
-        self.outline_pages.borrow_mut().clear();
-        if meta.outline.is_empty() {
-            let row = gtk::ListBoxRow::new();
-            row.set_activatable(false);
-            row.set_selectable(false);
-            let label = gtk::Label::new(Some("Bu belgede içindekiler yok."));
-            label.add_css_class("dim-label");
-            label.set_wrap(true);
-            label.set_xalign(0.0);
-            label.set_margin_top(14);
-            label.set_margin_bottom(14);
-            label.set_margin_start(14);
-            label.set_margin_end(14);
-            row.set_child(Some(&label));
-            self.outline_list.append(&row);
-        } else {
-            for entry in &meta.outline {
-                let row = gtk::ListBoxRow::new();
-                row.set_activatable(entry.page.is_some());
-                row.set_selectable(false);
-                row.add_css_class("veilpdf-outline-row");
-                let label = gtk::Label::new(Some(&entry.title));
-                label.set_xalign(0.0);
-                label.set_wrap(true);
-                label.set_wrap_mode(pango::WrapMode::WordChar);
-                label.set_margin_top(10);
-                label.set_margin_bottom(10);
-                label.set_margin_start(14 + (entry.depth.min(8) as i32) * 16);
-                label.set_margin_end(12);
-                row.set_child(Some(&label));
-                self.outline_list.append(&row);
-                self.outline_pages.borrow_mut().push(entry.page);
-            }
-        }
         *self.viewer.borrow_mut() = viewer.clone();
+        for bound in self.thumb_bound.borrow().values() {
+            bound.picture.set_paintable(None::<&gtk::gdk::Texture>);
+            bound.label.set_text("");
+        }
+        self.thumb_bound.borrow_mut().clear();
+        self.last_current.set(None);
+        self.current_pos.set(None);
+
+        let row_count = meta.pages.len().min(MAX_THUMB_ROWS);
+        let labels: Vec<String> = (0..row_count)
+            .map(|i| thumbnail_label(i, meta.book_map))
+            .collect();
+        *self.thumb_labels.borrow_mut() = labels.clone();
+        replace_strings(&self.thumb_model.borrow(), &labels);
+
+        let rows = outline_rows_for(meta);
+        let outline_count = rows.len();
+        *self.outline_rows.borrow_mut() = rows;
+        let blanks = vec![String::new(); outline_count];
+        replace_strings(&self.outline_model.borrow(), &blanks);
         self.thumb_adj.set_value(0.0);
     }
 
     pub fn set_thumbnail(&self, page: usize, texture: &gtk::gdk::Texture) {
-        if let Some(row) = self.rows.borrow().get(page) {
-            row.picture.set_paintable(Some(texture));
+        if let Some(bound) = self.thumb_bound.borrow().get(&page) {
+            bound.picture.set_paintable(Some(texture));
         }
     }
 
-    /// Drops the texture held by a row so evicted thumbnails are really freed.
+    /// Drops the texture held by a bound row so evicted thumbnails are really freed.
     pub fn clear_thumbnail(&self, page: usize) {
-        if let Some(row) = self.rows.borrow().get(page) {
-            row.picture.set_paintable(None::<&gtk::gdk::Texture>);
+        if let Some(bound) = self.thumb_bound.borrow().get(&page) {
+            bound.picture.set_paintable(None::<&gtk::gdk::Texture>);
         }
     }
 
     /// Updates the page number labels after a deferred book-map scan arrives.
     pub fn update_page_labels(&self, meta: &DocumentMeta) {
-        for (index, row) in self.rows.borrow().iter().enumerate() {
-            row.label.set_text(&thumbnail_label(index, meta.book_map));
+        let count = self.thumb_model.borrow().n_items() as usize;
+        let labels: Vec<String> = (0..count)
+            .map(|i| thumbnail_label(i, meta.book_map))
+            .collect();
+        *self.thumb_labels.borrow_mut() = labels;
+        let labels = self.thumb_labels.borrow();
+        for (pos, bound) in self.thumb_bound.borrow().iter() {
+            bound
+                .label
+                .set_text(labels.get(*pos).map(String::as_str).unwrap_or(""));
         }
     }
 
     pub fn set_current_page(&self, page: usize) {
+        let count = self.thumb_model.borrow().n_items() as usize;
+        if count == 0 || page >= count {
+            return;
+        }
         if self.last_current.get() == Some(page) {
             return;
         }
-        let rows = self.rows.borrow();
-        if rows.is_empty() || page >= rows.len() {
-            return;
+        self.current_pos.set(Some(page));
+        if let Some(prev) = self.last_current.get() {
+            if let Some(bound) = self.thumb_bound.borrow().get(&prev) {
+                bound.row.remove_css_class("veilpdf-current");
+                bound.content.remove_css_class("veilpdf-current");
+            }
         }
-        if let Some(prev) = self.last_current.get().and_then(|p| rows.get(p)) {
-            prev.row.remove_css_class("veilpdf-current");
-            prev.content.remove_css_class("veilpdf-current");
+        if let Some(bound) = self.thumb_bound.borrow().get(&page) {
+            bound.row.add_css_class("veilpdf-current");
+            bound.content.add_css_class("veilpdf-current");
         }
-        rows[page].row.add_css_class("veilpdf-current");
-        rows[page].content.add_css_class("veilpdf-current");
-        drop(rows);
         self.last_current.set(Some(page));
 
         // Keep the current thumbnail visible, like Okular's linked sidebar.
@@ -334,7 +509,7 @@ impl SidebarUi {
     }
 
     pub fn visible_thumb_range(&self) -> Vec<usize> {
-        let count = self.rows.borrow().len();
+        let count = self.thumb_model.borrow().n_items() as usize;
         if count == 0 {
             return Vec::new();
         }
@@ -362,6 +537,7 @@ fn _unused(_: glib::ExitCode) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::OutlineEntry;
 
     #[test]
     fn thumbnail_labels_follow_book_map_when_present() {
@@ -372,5 +548,34 @@ mod tests {
         assert_eq!(thumbnail_label(2, Some(map)), "–");
         assert_eq!(thumbnail_label(3, Some(map)), "1");
         assert_eq!(thumbnail_label(6, Some(map)), "4");
+    }
+
+    #[test]
+    fn outline_rows_use_placeholder_when_empty_and_preserve_entries() {
+        let mut meta = DocumentMeta::default();
+        let rows = outline_rows_for(&meta);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].placeholder);
+        assert_eq!(rows[0].page, None);
+
+        meta.outline = vec![
+            OutlineEntry {
+                title: "Bölüm".to_string(),
+                page: Some(2),
+                depth: 1,
+            },
+            OutlineEntry {
+                title: "Adsız".to_string(),
+                page: None,
+                depth: 0,
+            },
+        ];
+        let rows = outline_rows_for(&meta);
+        assert_eq!(rows.len(), 2);
+        assert!(!rows[0].placeholder);
+        assert_eq!(rows[0].title, "Bölüm");
+        assert_eq!(rows[0].page, Some(2));
+        assert_eq!(rows[0].depth, 1);
+        assert_eq!(rows[1].page, None);
     }
 }

@@ -1273,7 +1273,7 @@ dependencies = [
 
 [[package]]
 name = "veilpdf"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "async-channel",
  "gtk4",

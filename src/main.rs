@@ -76,36 +76,47 @@ fn self_test_one(renderer: &mut Renderer, path: &Path) -> Result<(), String> {
     let px = page_px_size(&meta.pages[0], scale);
     let (cols, rows) = tile_count(px, TILE_PX);
     let scale_q = (scale * 1000.0).round() as u32;
-    let mut max_w = 0u32;
-    let mut max_h = 0u32;
-    let mut max_bytes = 0usize;
-    let mut slowest_tile_ms = 0.0f64;
-    let started = Instant::now();
+    let mut jobs = Vec::with_capacity((cols * rows) as usize);
     for row in 0..rows {
         for col in 0..cols {
-            let t = Instant::now();
-            let tile = renderer.render(&RenderJob::Tile {
+            jobs.push(RenderJob::Tile {
                 page: 0,
                 col,
                 row,
                 scale_q,
                 scale,
                 tile_px: TILE_PX,
-            })?;
-            slowest_tile_ms = slowest_tile_ms.max(t.elapsed().as_secs_f64() * 1000.0);
-            max_w = max_w.max(tile.width);
-            max_h = max_h.max(tile.height);
-            max_bytes = max_bytes.max(tile.byte_len());
-            if tile.width > TILE_PX || tile.height > TILE_PX {
-                return Err(format!(
-                    "Döşeme boyut sınırı aşıldı: {}x{} > {TILE_PX}",
-                    tile.width, tile.height
-                ));
-            }
-            if tile.byte_len() != (tile.width * tile.height * 4) as usize {
-                return Err("Döşeme tampon boyutu tutarsız".to_string());
-            }
+            });
         }
+    }
+    let mut max_w = 0u32;
+    let mut max_h = 0u32;
+    let mut max_bytes = 0usize;
+    let mut slowest_tile_ms = 0.0f64;
+    let mut last_tile_at = Instant::now();
+    let mut validate_error: Option<String> = None;
+    let started = Instant::now();
+    let batch_results = renderer.render_tile_batch(&jobs, |tile| {
+        let now = Instant::now();
+        slowest_tile_ms = slowest_tile_ms.max((now - last_tile_at).as_secs_f64() * 1000.0);
+        last_tile_at = now;
+        max_w = max_w.max(tile.width);
+        max_h = max_h.max(tile.height);
+        max_bytes = max_bytes.max(tile.byte_len());
+        if tile.width > TILE_PX || tile.height > TILE_PX {
+            validate_error = Some(format!(
+                "Döşeme boyut sınırı aşıldı: {}x{} > {TILE_PX}",
+                tile.width, tile.height
+            ));
+        } else if tile.byte_len() != (tile.width * tile.height * 4) as usize {
+            validate_error = Some("Döşeme tampon boyutu tutarsız".to_string());
+        }
+    });
+    if let Some(err) = validate_error {
+        return Err(err);
+    }
+    for result in batch_results {
+        result?;
     }
     let total_tile_ms = started.elapsed().as_secs_f64() * 1000.0;
     let tile_count = cols * rows;

@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use veilpdf::book_pages::BookMap;
 use veilpdf::engine::{
-    resolve_pdfium_path, spawn_worker, Command, Event, RenderJob, RenderKey, Renderer,
+    resolve_pdfium_path, spawn_worker, Command, Event, RenderJob, RenderKey, Rendered, Renderer,
     BASE_WIDTH_PX, THUMB_WIDTH_PX,
 };
 use veilpdf::links::{hit_link, PdfPoint};
@@ -387,6 +387,54 @@ fn heavy_image_tiles_stay_bounded_in_size() {
 }
 
 #[test]
+fn tile_batch_render_matches_individual_renders() {
+    let mut r = new_renderer();
+    let meta = r.open(&fixture("sample.pdf")).unwrap();
+    let scale = 3.0f32;
+    let px = page_px_size(&meta.pages[0], scale);
+    let scale_q = (scale * 1000.0).round() as u32;
+    let mut jobs = Vec::new();
+    for (col, row) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+        if tile_rect(px, TILE_PX, col, row).is_some() {
+            jobs.push(RenderJob::Tile {
+                page: 0,
+                col,
+                row,
+                scale_q,
+                scale,
+                tile_px: TILE_PX,
+            });
+        }
+    }
+    assert!(jobs.len() >= 2);
+    let individual: Vec<Rendered> = jobs.iter().map(|job| r.render(job).unwrap()).collect();
+    let mut batched: Vec<Rendered> = Vec::new();
+    let results = r.render_tile_batch(&jobs, |image| batched.push(image));
+    assert!(results.iter().all(|result| result.is_ok()));
+    assert_eq!(batched.len(), individual.len());
+    for (single, group) in individual.iter().zip(batched.iter()) {
+        assert_eq!(single.key, group.key);
+        assert_eq!((single.width, single.height), (group.width, group.height));
+        assert_eq!(single.bgra, group.bgra);
+    }
+
+    // An invalid tile only fails its own slot; valid tiles still arrive.
+    let invalid = RenderJob::Tile {
+        page: 0,
+        col: 99,
+        row: 0,
+        scale_q,
+        scale,
+        tile_px: TILE_PX,
+    };
+    let mut received = 0usize;
+    let results = r.render_tile_batch(&[jobs[0].clone(), invalid], |_| received += 1);
+    assert!(results[0].is_ok());
+    assert!(results[1].is_err());
+    assert_eq!(received, 1);
+}
+
+#[test]
 fn worker_scans_links_on_demand_and_decodes_qr_for_current_generation_only() {
     let lib = resolve_pdfium_path().unwrap();
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
@@ -582,6 +630,76 @@ fn worker_runs_book_map_scan_only_after_pending_renders() {
         }
         other => panic!("expected BookMapReady, got {other:?}"),
     }
+
+    cmd_tx.send_blocking(Command::Shutdown).unwrap();
+    handle.join().unwrap();
+}
+
+#[test]
+fn worker_interleaves_book_scan_with_render_jobs() {
+    let lib = resolve_pdfium_path().unwrap();
+    let (cmd_tx, cmd_rx) = async_channel::unbounded();
+    let (evt_tx, evt_rx) = async_channel::unbounded();
+    let handle = spawn_worker(lib, cmd_rx, evt_tx);
+
+    cmd_tx
+        .send_blocking(Command::Open {
+            generation: 5,
+            path: fixture("book_pages.pdf"),
+        })
+        .unwrap();
+    match evt_rx.recv_blocking().unwrap() {
+        Event::Opened { generation, .. } => assert_eq!(generation, 5),
+        other => panic!("expected Opened, got {other:?}"),
+    }
+
+    // Alternate two base keys so consecutive jobs are not deduplicated.
+    let jobs: Vec<RenderJob> = (0..12).map(|i| RenderJob::Base { page: i % 2 }).collect();
+    cmd_tx
+        .send_blocking(Command::SetJobs {
+            generation: 5,
+            jobs,
+        })
+        .unwrap();
+    cmd_tx
+        .send_blocking(Command::ScanBookMap { generation: 5 })
+        .unwrap();
+
+    let mut rendered_before = 0usize;
+    let mut rendered_after = 0usize;
+    let mut got_map = false;
+    loop {
+        match evt_rx.recv_blocking().unwrap() {
+            Event::Rendered {
+                generation, image, ..
+            } => {
+                assert_eq!(generation, 5);
+                assert!(matches!(image.key, RenderKey::Base { .. }));
+                if got_map {
+                    rendered_after += 1;
+                } else {
+                    rendered_before += 1;
+                }
+            }
+            Event::BookMapReady {
+                generation,
+                book_map,
+            } => {
+                assert_eq!(generation, 5);
+                assert_eq!(book_map, Some(BookMap::new(-3)));
+                got_map = true;
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        if rendered_before + rendered_after == 12 && got_map {
+            break;
+        }
+    }
+    assert_eq!(rendered_before + rendered_after, 12);
+    assert!(
+        rendered_after > 0,
+        "book scan should finish while renders remain: before={rendered_before}, after={rendered_after}"
+    );
 
     cmd_tx.send_blocking(Command::Shutdown).unwrap();
     handle.join().unwrap();

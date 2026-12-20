@@ -28,6 +28,8 @@ pub const BASE_WIDTH_PX: u32 = 700;
 pub const THUMB_WIDTH_PX: u32 = 160;
 /// Number of pages sampled for printed ("book") page number detection.
 const BOOK_SCAN_SAMPLE_PAGES: usize = 16;
+/// Maximum consecutive same-page tiles rendered per single page load.
+const MAX_TILE_BATCH: usize = 4;
 
 /// Render flags from `fpdfview.h`: draw annotation appearances and cap
 /// PDFium's decoded-image cache so huge embedded images cannot exhaust memory.
@@ -355,49 +357,40 @@ impl Renderer {
         self.doc.as_ref().map(|d| d.meta.pages.len()).unwrap_or(0)
     }
 
-    /// Detects the printed-page offset by sampling text glyphs in the top and
-    /// bottom edge bands. Runs after initial render jobs so it never delays
-    /// first paint.
-    pub fn scan_book_map(&self) -> Option<BookMap> {
-        crate::perf::mark("engine.book_scan.start");
+    fn start_book_scan(&self, generation: u64) -> Option<BookScanState> {
         let doc = self.doc.as_ref()?;
         let page_total = doc.meta.pages.len();
-        let sample = sample_indices(page_total, BOOK_SCAN_SAMPLE_PAGES);
-        let mut labels: Vec<Option<u32>> = vec![None; page_total];
-        let mut offset_counts: Vec<(i64, usize)> = Vec::new();
+        Some(BookScanState {
+            generation,
+            sample: sample_indices(page_total, BOOK_SCAN_SAMPLE_PAGES),
+            cursor: 0,
+            labels: vec![None; page_total],
+            offset_counts: Vec::new(),
+            finished: false,
+        })
+    }
+
+    fn detect_book_page_label(&self, index0: usize) -> Option<u32> {
+        let doc = self.doc.as_ref()?;
+        let info = doc.meta.pages.get(index0)?;
         let b = self.bindings();
-        for index0 in sample {
-            let info = &doc.meta.pages[index0];
-            let page = unsafe { b.FPDF_LoadPage(doc.raw, index0 as i32) };
-            if page.is_null() {
-                continue;
-            }
-            let chars = collect_edge_text_chars(b, page, info.height_pt);
-            let label =
-                detect_printed_page_number(&chars, info.width_pt as f64, info.height_pt as f64);
-            unsafe { b.FPDF_ClosePage(page) };
-            labels[index0] = label;
-            if let Some(number) = label {
-                let offset = number as i64 - (index0 as i64 + 1);
-                if let Some(entry) = offset_counts.iter_mut().find(|(o, _)| *o == offset) {
-                    entry.1 += 1;
-                } else {
-                    offset_counts.push((offset, 1));
-                }
-                // Five pages agreeing on the same non-zero offset is decisive;
-                // stop sampling early on consistent textbooks.
-                if offset != 0
-                    && offset_counts
-                        .iter()
-                        .any(|(o, count)| *o == offset && *count >= 5)
-                {
-                    break;
-                }
-            }
+        let page = unsafe { b.FPDF_LoadPage(doc.raw, index0 as i32) };
+        if page.is_null() {
+            return None;
         }
-        let map = infer_book_map(&labels);
-        crate::perf::mark("engine.book_scan.done");
-        map
+        let chars = collect_edge_text_chars(b, page, info.height_pt);
+        let label = detect_printed_page_number(&chars, info.width_pt as f64, info.height_pt as f64);
+        unsafe { b.FPDF_ClosePage(page) };
+        label
+    }
+
+    /// Detects the printed-page offset by sampling text glyphs in the top and
+    /// bottom edge bands. The worker interleaves this with render jobs so it
+    /// never delays first paint or blocks scrolling for long.
+    pub fn scan_book_map(&self) -> Option<BookMap> {
+        let mut state = self.start_book_scan(0)?;
+        while !step_book_scan(self, &mut state) {}
+        infer_book_map(&state.labels)
     }
 
     /// Loads one page and extracts its URI link annotations. Called on demand
@@ -428,6 +421,100 @@ impl Renderer {
         };
         unsafe { b.FPDF_ClosePage(page) };
         Ok(links)
+    }
+
+    /// Renders several tiles of the same page while keeping the PDFium page
+    /// loaded once, avoiding a content-stream parse per tile. Each successful
+    /// tile is delivered immediately through `on_tile`.
+    pub fn render_tile_batch<F>(
+        &self,
+        jobs: &[RenderJob],
+        mut on_tile: F,
+    ) -> Vec<Result<(), String>>
+    where
+        F: FnMut(Rendered),
+    {
+        let Some(doc) = self.doc.as_ref() else {
+            return jobs
+                .iter()
+                .map(|_| Err("Açık belge yok.".to_string()))
+                .collect();
+        };
+        let Some(first) = jobs.first() else {
+            return Vec::new();
+        };
+        let RenderJob::Tile {
+            page: first_page, ..
+        } = first
+        else {
+            return jobs
+                .iter()
+                .map(|job| self.render(job).map(&mut on_tile))
+                .collect();
+        };
+        let same_page = jobs
+            .iter()
+            .all(|job| matches!(job, RenderJob::Tile { page, .. } if page == first_page));
+        if !same_page {
+            return jobs
+                .iter()
+                .map(|job| self.render(job).map(&mut on_tile))
+                .collect();
+        }
+        let Some(info) = doc.meta.pages.get(*first_page) else {
+            let err = format!("Sayfa aralık dışı: {first_page}");
+            return jobs.iter().map(|_| Err(err.clone())).collect();
+        };
+        let b = self.bindings();
+        let page = unsafe { b.FPDF_LoadPage(doc.raw, *first_page as i32) };
+        if page.is_null() {
+            let err = format!("Sayfa yüklenemedi: {first_page}");
+            return jobs.iter().map(|_| Err(err.clone())).collect();
+        }
+        let mut results = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            let result = (|| -> Result<Rendered, String> {
+                let RenderJob::Tile {
+                    col,
+                    row,
+                    scale,
+                    tile_px,
+                    ..
+                } = job
+                else {
+                    return Err("Toplu render yalnızca döşemeler içindir.".to_string());
+                };
+                let key = job.key();
+                let page_px = page_px_size(info, *scale);
+                let rect = tile_rect(page_px, *tile_px, *col, *row)
+                    .ok_or_else(|| format!("Döşeme aralık dışı: {col},{row}"))?;
+                let sx = page_px.0 as f32 / info.width_pt.max(0.01);
+                let sy = page_px.1 as f32 / info.height_pt.max(0.01);
+                let (w, h, bgra) = self.render_pixels_loaded(
+                    b,
+                    page,
+                    sx,
+                    sy,
+                    (rect.x, rect.y),
+                    (rect.width, rect.height),
+                )?;
+                Ok(Rendered {
+                    key,
+                    width: w,
+                    height: h,
+                    bgra,
+                })
+            })();
+            match result {
+                Ok(image) => {
+                    on_tile(image);
+                    results.push(Ok(()));
+                }
+                Err(err) => results.push(Err(err)),
+            }
+        }
+        unsafe { b.FPDF_ClosePage(page) };
+        results
     }
 
     /// Renders the requested preview, thumbnail or tile.
@@ -635,10 +722,6 @@ impl Renderer {
         origin_px: (u32, u32),
         out_px: (u32, u32),
     ) -> Result<(u32, u32, Vec<u8>), String> {
-        let (w, h) = out_px;
-        if w == 0 || h == 0 {
-            return Err("Geçersiz render boyutu.".to_string());
-        }
         let (sx, sy) = self.page_px_scale(page_index, page_px)?;
         let b = self.bindings();
 
@@ -646,48 +729,59 @@ impl Renderer {
         if page.is_null() {
             return Err(format!("Sayfa yüklenemedi: {page_index}"));
         }
+        let result = self.render_pixels_loaded(b, page, sx, sy, origin_px, out_px);
+        unsafe { b.FPDF_ClosePage(page) };
+        result
+    }
 
+    fn render_pixels_loaded(
+        &self,
+        b: &dyn PdfiumLibraryBindings,
+        page: FPDF_PAGE,
+        sx: f32,
+        sy: f32,
+        origin_px: (u32, u32),
+        out_px: (u32, u32),
+    ) -> Result<(u32, u32, Vec<u8>), String> {
+        let (w, h) = out_px;
+        if w == 0 || h == 0 {
+            return Err("Geçersiz render boyutu.".to_string());
+        }
         let stride = (w as usize) * 4;
         let mut bgra = vec![0u8; stride * h as usize];
 
-        let result = (|| -> Result<(), String> {
-            let bitmap = unsafe {
-                b.FPDFBitmap_CreateEx(
-                    w as i32,
-                    h as i32,
-                    FPDF_BITMAP_BGRA,
-                    bgra.as_mut_ptr() as *mut std::ffi::c_void,
-                    stride as i32,
-                )
+        let bitmap = unsafe {
+            b.FPDFBitmap_CreateEx(
+                w as i32,
+                h as i32,
+                FPDF_BITMAP_BGRA,
+                bgra.as_mut_ptr() as *mut std::ffi::c_void,
+                stride as i32,
+            )
+        };
+        if bitmap.is_null() {
+            return Err("PDFium bitmap oluşturulamadı.".to_string());
+        }
+
+        unsafe {
+            let _ = b.FPDFBitmap_FillRect(bitmap, 0, 0, w as i32, h as i32, 0xFFFF_FFFF);
+            let matrix = FS_MATRIX {
+                a: sx,
+                b: 0.0,
+                c: 0.0,
+                d: sy,
+                e: -(origin_px.0 as f32),
+                f: -(origin_px.1 as f32),
             };
-            if bitmap.is_null() {
-                return Err("PDFium bitmap oluşturulamadı.".to_string());
-            }
-
-            unsafe {
-                let _ = b.FPDFBitmap_FillRect(bitmap, 0, 0, w as i32, h as i32, 0xFFFF_FFFF);
-                let matrix = FS_MATRIX {
-                    a: sx,
-                    b: 0.0,
-                    c: 0.0,
-                    d: sy,
-                    e: -(origin_px.0 as f32),
-                    f: -(origin_px.1 as f32),
-                };
-                let clip = FS_RECTF {
-                    left: 0.0,
-                    top: 0.0,
-                    right: w as f32,
-                    bottom: h as f32,
-                };
-                b.FPDF_RenderPageBitmapWithMatrix(bitmap, page, &matrix, &clip, RENDER_FLAGS);
-                b.FPDFBitmap_Destroy(bitmap);
-            }
-            Ok(())
-        })();
-
-        unsafe { b.FPDF_ClosePage(page) };
-        result?;
+            let clip = FS_RECTF {
+                left: 0.0,
+                top: 0.0,
+                right: w as f32,
+                bottom: h as f32,
+            };
+            b.FPDF_RenderPageBitmapWithMatrix(bitmap, page, &matrix, &clip, RENDER_FLAGS);
+            b.FPDFBitmap_Destroy(bitmap);
+        }
 
         // PDFium fills BGRx bytes; make alpha explicitly opaque.
         for px in bgra.chunks_exact_mut(4) {
@@ -977,6 +1071,50 @@ pub fn decode_pdf_text(bytes: &[u8]) -> String {
     String::from_utf16_lossy(&units).trim().to_string()
 }
 
+/// Incremental printed-page sampling state owned by the worker.
+struct BookScanState {
+    generation: u64,
+    sample: Vec<usize>,
+    cursor: usize,
+    labels: Vec<Option<u32>>,
+    offset_counts: Vec<(i64, usize)>,
+    finished: bool,
+}
+
+/// Scans at most one sampled page. Returns true once sampling is complete
+/// (all samples visited or five pages agreed on the same non-zero offset).
+fn step_book_scan(renderer: &Renderer, state: &mut BookScanState) -> bool {
+    if state.finished {
+        return true;
+    }
+    if let Some(&index0) = state.sample.get(state.cursor) {
+        state.cursor += 1;
+        if let Some(number) = renderer.detect_book_page_label(index0) {
+            state.labels[index0] = Some(number);
+            let offset = number as i64 - (index0 as i64 + 1);
+            if let Some(entry) = state.offset_counts.iter_mut().find(|(o, _)| *o == offset) {
+                entry.1 += 1;
+            } else {
+                state.offset_counts.push((offset, 1));
+            }
+            // Five pages agreeing on the same non-zero offset is decisive;
+            // stop sampling early on consistent textbooks.
+            if offset != 0
+                && state
+                    .offset_counts
+                    .iter()
+                    .any(|(o, count)| *o == offset && *count >= 5)
+            {
+                state.finished = true;
+            }
+        }
+    }
+    if state.cursor >= state.sample.len() {
+        state.finished = true;
+    }
+    state.finished
+}
+
 /// Starts the single PDFium worker thread.
 pub fn spawn_worker(
     pdfium_path: PathBuf,
@@ -1005,7 +1143,9 @@ fn worker_main(
     let mut current_doc = false;
     let mut pending: VecDeque<RenderJob> = VecDeque::new();
     let mut last_completed: Option<(u64, RenderKey)> = None;
-    let mut book_scan: Option<u64> = None;
+    let mut book_scan: Option<BookScanState> = None;
+    let mut just_scanned = false;
+    let mut rendered_generation: Option<u64> = None;
 
     loop {
         // Always apply newly arrived commands before choosing the next job so
@@ -1031,20 +1171,97 @@ fn worker_main(
             }
         }
 
+        // Low-priority book-page scan: progresses page by page while idle and
+        // interleaves one sampled page between render jobs once the first page
+        // of this generation has been painted.
+        if book_scan.is_some() {
+            let idle = pending.is_empty();
+            let first_painted = current_doc && rendered_generation == Some(generation);
+            if idle || (!just_scanned && first_painted) {
+                let mut finished = true;
+                let mut finished_generation = generation;
+                let mut finished_map = None;
+                if let (Some(state), Some(r)) = (book_scan.as_mut(), renderer.as_ref()) {
+                    finished = step_book_scan(r, state);
+                    finished_generation = state.generation;
+                    if finished {
+                        finished_map = Some(infer_book_map(&state.labels));
+                    }
+                }
+                just_scanned = true;
+                if finished {
+                    book_scan = None;
+                    just_scanned = false;
+                    crate::perf::mark("engine.book_scan.done");
+                    let _ = events.send_blocking(Event::BookMapReady {
+                        generation: finished_generation,
+                        book_map: finished_map.flatten(),
+                    });
+                }
+                continue;
+            }
+        }
+
         if let Some(job) = pending.pop_front() {
             let Some(r) = renderer.as_ref() else { continue };
             if !current_doc {
                 continue;
             }
-            let key = job.key();
-            if last_completed.as_ref() == Some(&(generation, key.clone())) {
+            if last_completed.as_ref() == Some(&(generation, job.key())) {
                 // The UI has not yet observed this exact result; don't render it twice.
                 continue;
             }
+            if let RenderJob::Tile {
+                page: tile_page, ..
+            } = &job
+            {
+                // Keep the PDFium page loaded across up to a few consecutive
+                // tiles of the same page; events are still sent per tile.
+                let tile_page = *tile_page;
+                let mut batch = vec![job];
+                while batch.len() < MAX_TILE_BATCH {
+                    let same_page = matches!(
+                        pending.front(),
+                        Some(RenderJob::Tile { page, .. }) if *page == tile_page
+                    );
+                    if !same_page {
+                        break;
+                    }
+                    let Some(next) = pending.pop_front() else {
+                        break;
+                    };
+                    if last_completed.as_ref() == Some(&(generation, next.key())) {
+                        continue;
+                    }
+                    batch.push(next);
+                }
+                let started = Instant::now();
+                let mut last_key: Option<RenderKey> = None;
+                let results = r.render_tile_batch(&batch, |image| {
+                    last_key = Some(image.key.clone());
+                    let _ = events.send_blocking(Event::Rendered {
+                        generation,
+                        image,
+                        elapsed_ms: started.elapsed().as_secs_f32() * 1000.0,
+                    });
+                });
+                if let Some(key) = last_key {
+                    last_completed = Some((generation, key));
+                    rendered_generation = Some(generation);
+                    just_scanned = false;
+                }
+                for err in results.into_iter().filter_map(Result::err) {
+                    eprintln!("[veilpdf] render job failed: {err}");
+                }
+                continue;
+            }
+            let key = job.key();
             let started = Instant::now();
             match r.render(&job) {
                 Ok(image) => {
                     last_completed = Some((generation, key));
+                    rendered_generation = Some(generation);
+                    just_scanned = false;
                     let _ = events.send_blocking(Event::Rendered {
                         generation,
                         image,
@@ -1053,20 +1270,6 @@ fn worker_main(
                 }
                 Err(err) => {
                     eprintln!("[veilpdf] render job failed: {err}");
-                }
-            }
-            continue;
-        }
-
-        // Low-priority metadata work only runs once render jobs are drained.
-        if let Some(gen) = book_scan.take() {
-            if gen == generation && current_doc {
-                if let Some(r) = renderer.as_ref() {
-                    let book_map = r.scan_book_map();
-                    let _ = events.send_blocking(Event::BookMapReady {
-                        generation: gen,
-                        book_map,
-                    });
                 }
             }
             continue;
@@ -1109,7 +1312,7 @@ fn handle_command(
     current_doc: &mut bool,
     pending: &mut VecDeque<RenderJob>,
     last_completed: &mut Option<(u64, RenderKey)>,
-    book_scan: &mut Option<u64>,
+    book_scan: &mut Option<BookScanState>,
 ) -> ControlFlow {
     match cmd {
         Command::Shutdown => ControlFlow::Stop,
@@ -1164,8 +1367,11 @@ fn handle_command(
             ControlFlow::Continue
         }
         Command::ScanBookMap { generation: gen } => {
-            if gen == *generation && *current_doc {
-                *book_scan = Some(gen);
+            if gen == *generation && *current_doc && book_scan.is_none() {
+                if let Some(r) = renderer.as_ref() {
+                    *book_scan = r.start_book_scan(gen);
+                    crate::perf::mark("engine.book_scan.start");
+                }
             }
             ControlFlow::Continue
         }

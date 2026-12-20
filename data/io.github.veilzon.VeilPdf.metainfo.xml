@@ -58,6 +58,12 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.1.8" date="2026-12-20">
+      <description>
+        <p>Scalable sidebar and render pipeline: Pages and Outline are now virtualized with GtkListView, so only visible rows create widgets and thumbnails bind from the byte-budgeted cache. Book-page detection runs incrementally between render jobs after the first page (still early-stopping when five pages agree), updating page numbers sooner without blocking scrolling. Consecutive tiles of the same page are rendered under a single PDFium page load in batches of up to four while each tile is still delivered immediately. The self-test now exercises batched tile rendering; in local measurements the heavy.pdf tile pass dropped from ~100 ms to ~47 ms.</p>
+        <p xml:lang="tr">Ölçeklenen kenar çubuğu ve render hattı: Sayfalar ve İçindekiler artık GtkListView ile sanallaştırılıyor; yalnızca görünen satırlar widget oluşturuyor ve küçük resimler byte bütçeli önbellekten bağlanıyor. Kitap sayfası algılama ilk sayfadan sonra render işleri arasında parça parça ilerliyor (5 sayfa anlaşınca yine erken duruyor); sayfa numaraları scroll'u bloklamadan daha erken güncelleniyor. Aynı sayfanın ardışık döşemeleri tek PDFium sayfa yüklemesi altında en fazla dörtlük gruplarla çiziliyor ve her döşeme yine hemen iletilmektedir. Self-test artık toplu döşeme render'ını da ölçüyor; yerel ölçümde heavy.pdf döşeme turu ~100 ms'den ~47 ms'ye indi.</p>
+      </description>
+    </release>
     <release version="0.1.7" date="2026-12-20">
       <description>
         <p>Performance and memory pass: opening a PDF now reads page sizes without parsing every page, scans link annotations only for visible pages, and defers sidebar population and book-page detection until after the first preview. On X11 VeilPDF defaults to Cairo software rendering (override with GSK_RENDERER), default-reader and update checks run after first paint, and caches use adaptive byte budgets (56 MiB normal, 28 MiB when less than 768 MiB is available) with byte-budgeted thumbnails whose textures are released from the sidebar on eviction. In local measurements a 193-page textbook's PDFium open dropped from ~930 ms to ~20–65 ms and X11/Cairo process RSS dropped from ~276 MiB to ~170 MiB.</p>

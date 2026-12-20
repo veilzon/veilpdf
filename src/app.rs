@@ -486,6 +486,7 @@ fn present_window(app: &adw::Application, state: &Rc<AppState>, start_in_viewer:
         window.present();
         return;
     }
+    crate::perf::mark("window.build.start");
 
     let slot: ViewerSlot = Rc::new(RefCell::new(Weak::new()));
     let pdfium_path = engine::resolve_pdfium_path()
@@ -835,7 +836,6 @@ fn present_window(app: &adw::Application, state: &Rc<AppState>, start_in_viewer:
         btn_label: default_btn_label.clone(),
         hint: default_hint.clone(),
     });
-    refresh_default_ui(state);
 
     let content_col = gtk::Box::new(gtk::Orientation::Vertical, 0);
     content_col.set_halign(gtk::Align::Center);
@@ -1162,8 +1162,26 @@ fn present_window(app: &adw::Application, state: &Rc<AppState>, start_in_viewer:
         window.add_controller(drop);
     }
 
+    crate::perf::mark("window.build.done");
     window.present();
-    start_update_check(state, false);
+    crate::perf::mark("window.presented");
+
+    // The welcome screen's default-reader check spawns xdg-mime/gio; run it
+    // after the window is on screen instead of delaying first paint.
+    {
+        let st = state.clone();
+        let delay = if start_in_viewer { 500 } else { 60 };
+        glib::timeout_add_local_once(Duration::from_millis(delay), move || {
+            refresh_default_ui(&st);
+        });
+    }
+    // Keep the automatic update check on every launch, but let first paint win.
+    {
+        let st = state.clone();
+        glib::timeout_add_local_once(Duration::from_millis(900), move || {
+            start_update_check(&st, false);
+        });
+    }
 
     if state.smoke {
         let app = app.clone();
@@ -1449,13 +1467,16 @@ pub fn run(open_paths: Vec<PathBuf>, smoke: bool) -> glib::ExitCode {
     }
 
     app.connect_startup(|_| {
+        crate::perf::mark("startup.begin");
         // Keep the user-local icon in sync with the running build before the
         // first icon lookup (window, taskbar, About dialog).
         default_reader::sync_user_icons();
+        crate::perf::mark("startup.icons_done");
         // GTK (and its display/theme) is initialized at startup; install the
         // custom stylesheet here so gdk::Display::default() is available.
         install_css();
         gtk::Window::set_default_icon_name(APP_ID);
+        crate::perf::mark("startup.done");
     });
 
     {
@@ -1467,6 +1488,7 @@ pub fn run(open_paths: Vec<PathBuf>, smoke: bool) -> glib::ExitCode {
     {
         let st = state.clone();
         app.connect_open(move |app, files, _hint| {
+            crate::perf::mark("app.connect_open");
             let path = files.iter().filter_map(|f| f.path()).next();
             present_window(app, &st, path.is_some());
             if let Some(path) = path {

@@ -128,7 +128,8 @@ fn self_test_one(renderer: &mut Renderer, path: &Path) -> Result<(), String> {
         max_h,
         max_bytes / 1024
     );
-    match meta.book_map {
+    let book_map = renderer.scan_book_map();
+    match book_map {
         Some(map) => println!(
             "[self-test] kitap sayfası eşlemesi: basılı sayfa = PDF {:+} (son basılı sayfa {})",
             map.offset,
@@ -139,7 +140,32 @@ fn self_test_one(renderer: &mut Renderer, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// On X11 (Pardus/ETAP), software Cairo rendering avoids slow GL probing and
+/// keeps RSS far lower than GTK's GL renderer. Explicit user settings win.
+fn choose_render_backend(
+    gsk_renderer_set: bool,
+    wayland_display_set: bool,
+) -> Option<&'static str> {
+    if !gsk_renderer_set && !wayland_display_set {
+        Some("cairo")
+    } else {
+        None
+    }
+}
+
+fn configure_render_backend() {
+    let gsk_set = std::env::var_os("GSK_RENDERER").is_some();
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    if let Some(renderer) = choose_render_backend(gsk_set, wayland) {
+        std::env::set_var("GSK_RENDERER", renderer);
+        veilpdf::perf::mark("render_backend.cairo");
+    }
+}
+
 fn main() -> glib::ExitCode {
+    veilpdf::perf::init();
+    veilpdf::perf::mark("main.start");
+    configure_render_backend();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let mut files: Vec<PathBuf> = Vec::new();
     let mut gui_smoke = false;
@@ -177,4 +203,17 @@ fn main() -> glib::ExitCode {
     }
 
     veilpdf::app::run(files, gui_smoke)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn x11_defaults_to_cairo_unless_user_chose_a_renderer() {
+        assert_eq!(choose_render_backend(false, false), Some("cairo"));
+        assert_eq!(choose_render_backend(true, false), None);
+        assert_eq!(choose_render_backend(false, true), None);
+        assert_eq!(choose_render_backend(true, true), None);
+    }
 }

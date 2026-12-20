@@ -13,7 +13,8 @@ use std::time::Instant;
 use pdfium_render::prelude::*;
 
 use crate::book_pages::{
-    detect_printed_page_number, infer_book_map, sample_indices, TextChar, EDGE_BAND_FRACTION,
+    detect_printed_page_number, infer_book_map, sample_indices, BookMap, TextChar,
+    EDGE_BAND_FRACTION,
 };
 use crate::links::{
     sanitize_url, LinkRect, PageLink, PdfPoint, QrCode, QR_SCAN_HALF_PT, QR_SCAN_SCALE,
@@ -22,7 +23,7 @@ use crate::model::{DocumentMeta, OutlineEntry, PageInfo};
 use crate::tiles::{page_px_size, tile_rect, TileRect};
 
 /// Width in device pixels of the cached low-resolution base preview.
-pub const BASE_WIDTH_PX: u32 = 900;
+pub const BASE_WIDTH_PX: u32 = 700;
 /// Width in device pixels of sidebar thumbnails.
 pub const THUMB_WIDTH_PX: u32 = 160;
 /// Number of pages sampled for printed ("book") page number detection.
@@ -131,6 +132,17 @@ pub enum Command {
         generation: u64,
         jobs: Vec<RenderJob>,
     },
+    /// Scans URI link annotations for the given pages on demand. Answered with
+    /// one `Event::PageLinks` per scanned page.
+    ScanLinks {
+        generation: u64,
+        pages: Vec<usize>,
+    },
+    /// Detects the printed-page offset after pending render jobs are done.
+    /// Answered with `Event::BookMapReady`.
+    ScanBookMap {
+        generation: u64,
+    },
     /// Decodes QR codes in a small crop around a tapped page point (top-left
     /// PDF points). Answered with `Event::QrDecoded`.
     DecodeQr {
@@ -157,12 +169,25 @@ pub enum Event {
         image: Rendered,
         elapsed_ms: f32,
     },
+    PageLinks {
+        generation: u64,
+        page: usize,
+        links: Vec<PageLink>,
+    },
+    BookMapReady {
+        generation: u64,
+        book_map: Option<BookMap>,
+    },
     QrDecoded {
         generation: u64,
         page: usize,
         codes: Vec<QrCode>,
         /// The decoded QR containing the originally tapped point, if any.
         hit: Option<QrCode>,
+        /// Link annotations of the tapped page (scanned lazily if needed).
+        links: Vec<PageLink>,
+        /// The link annotation containing the originally tapped point, if any.
+        link_hit: Option<PageLink>,
     },
 }
 
@@ -234,6 +259,7 @@ impl Drop for Renderer {
 impl Renderer {
     pub fn new(pdfium_path: &Path) -> Result<Self, String> {
         let pdfium = pdfium_bindings(pdfium_path)?;
+        crate::perf::mark("engine.renderer_new");
         Ok(Self { pdfium, doc: None })
     }
 
@@ -251,6 +277,7 @@ impl Renderer {
 
     /// Opens a PDF, replacing any previously open document.
     pub fn open(&mut self, path: &Path) -> Result<DocumentMeta, String> {
+        crate::perf::mark("engine.open.start");
         self.close_doc();
 
         let path_str = path
@@ -262,6 +289,7 @@ impl Renderer {
 
         let b = self.bindings();
         let raw = unsafe { b.FPDF_LoadDocument(path_str, None) };
+        crate::perf::mark("engine.load_document");
         if raw.is_null() {
             let code = unsafe { b.FPDF_GetLastError() } as u64;
             return Err(match code {
@@ -282,74 +310,124 @@ impl Renderer {
         }
 
         let page_total = page_count as usize;
-        let sample = sample_indices(page_total, BOOK_SCAN_SAMPLE_PAGES);
-        let mut sample_cursor = 0usize;
-        let mut labels: Vec<Option<u32>> = vec![None; page_total];
+        // Read page sizes from the page tree only; FPDF_LoadPage would parse
+        // every page's content stream and make opening large textbooks slow.
         let mut pages = Vec::with_capacity(page_total);
-        let mut links_by_page = Vec::with_capacity(page_total);
         for index in 0..page_count {
-            let index0 = index as usize;
-            let sample_this = sample.get(sample_cursor) == Some(&index0);
-            if sample_this {
-                sample_cursor += 1;
-            }
-            let page = unsafe { b.FPDF_LoadPage(raw, index) };
-            let (info, links) = if page.is_null() {
-                (
-                    PageInfo {
-                        width_pt: 595.0,
-                        height_pt: 842.0,
-                    },
-                    Vec::new(),
-                )
+            let mut size = FS_SIZEF {
+                width: 0.0,
+                height: 0.0,
+            };
+            let info = if unsafe { b.FPDF_GetPageSizeByIndexF(raw, index, &mut size) } != 0 {
+                PageInfo {
+                    width_pt: size.width,
+                    height_pt: size.height,
+                }
+                .sanitized()
             } else {
-                let w = unsafe { b.FPDF_GetPageWidthF(page) };
-                let h = unsafe { b.FPDF_GetPageHeightF(page) };
-                let info = PageInfo {
-                    width_pt: w,
-                    height_pt: h,
+                PageInfo {
+                    width_pt: 595.0,
+                    height_pt: 842.0,
                 }
-                .sanitized();
-                let links = if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
-                    collect_page_links(b, raw, page, info.height_pt)
-                } else {
-                    Vec::new()
-                };
-                if sample_this {
-                    let chars = collect_edge_text_chars(b, page, info.height_pt);
-                    labels[index0] = detect_printed_page_number(
-                        &chars,
-                        info.width_pt as f64,
-                        info.height_pt as f64,
-                    );
-                }
-                unsafe { b.FPDF_ClosePage(page) };
-                (info, links)
             };
             pages.push(info);
-            links_by_page.push(links);
         }
+        crate::perf::mark("engine.page_sizes");
 
         let title = get_meta_text(b, raw, "Title").filter(|t| !t.is_empty());
         let outline = collect_outline(b, raw, pages.len());
-        let book_map = infer_book_map(&labels);
 
         let meta = DocumentMeta {
             pages,
             outline,
             title,
-            links: links_by_page,
-            book_map,
+            book_map: None,
         };
         self.doc = Some(OpenDoc {
             raw,
             meta: meta.clone(),
         });
+        crate::perf::mark("engine.open.done");
         Ok(meta)
     }
 
     pub fn page_count(&self) -> usize {
         self.doc.as_ref().map(|d| d.meta.pages.len()).unwrap_or(0)
+    }
+
+    /// Detects the printed-page offset by sampling text glyphs in the top and
+    /// bottom edge bands. Runs after initial render jobs so it never delays
+    /// first paint.
+    pub fn scan_book_map(&self) -> Option<BookMap> {
+        crate::perf::mark("engine.book_scan.start");
+        let doc = self.doc.as_ref()?;
+        let page_total = doc.meta.pages.len();
+        let sample = sample_indices(page_total, BOOK_SCAN_SAMPLE_PAGES);
+        let mut labels: Vec<Option<u32>> = vec![None; page_total];
+        let mut offset_counts: Vec<(i64, usize)> = Vec::new();
+        let b = self.bindings();
+        for index0 in sample {
+            let info = &doc.meta.pages[index0];
+            let page = unsafe { b.FPDF_LoadPage(doc.raw, index0 as i32) };
+            if page.is_null() {
+                continue;
+            }
+            let chars = collect_edge_text_chars(b, page, info.height_pt);
+            let label =
+                detect_printed_page_number(&chars, info.width_pt as f64, info.height_pt as f64);
+            unsafe { b.FPDF_ClosePage(page) };
+            labels[index0] = label;
+            if let Some(number) = label {
+                let offset = number as i64 - (index0 as i64 + 1);
+                if let Some(entry) = offset_counts.iter_mut().find(|(o, _)| *o == offset) {
+                    entry.1 += 1;
+                } else {
+                    offset_counts.push((offset, 1));
+                }
+                // Five pages agreeing on the same non-zero offset is decisive;
+                // stop sampling early on consistent textbooks.
+                if offset != 0
+                    && offset_counts
+                        .iter()
+                        .any(|(o, count)| *o == offset && *count >= 5)
+                {
+                    break;
+                }
+            }
+        }
+        let map = infer_book_map(&labels);
+        crate::perf::mark("engine.book_scan.done");
+        map
+    }
+
+    /// Loads one page and extracts its URI link annotations. Called on demand
+    /// after the first paint instead of scanning every page at open.
+    pub fn page_links(&self, page_index: usize) -> Result<Vec<PageLink>, String> {
+        let doc = self
+            .doc
+            .as_ref()
+            .ok_or_else(|| "Açık belge yok.".to_string())?;
+        let info = doc
+            .meta
+            .pages
+            .get(page_index)
+            .ok_or_else(|| format!("Sayfa aralık dışı: {page_index}"))?;
+        let b = self.bindings();
+        let page = unsafe { b.FPDF_LoadPage(doc.raw, page_index as i32) };
+        if page.is_null() {
+            return Err(format!("Sayfa yüklenemedi: {page_index}"));
+        }
+        let links = if info.width_pt.is_finite()
+            && info.height_pt.is_finite()
+            && info.width_pt > 0.0
+            && info.height_pt > 0.0
+        {
+            collect_page_links(b, doc.raw, page, info.height_pt)
+        } else {
+            Vec::new()
+        };
+        unsafe { b.FPDF_ClosePage(page) };
+        Ok(links)
     }
 
     /// Renders the requested preview, thumbnail or tile.
@@ -927,6 +1005,7 @@ fn worker_main(
     let mut current_doc = false;
     let mut pending: VecDeque<RenderJob> = VecDeque::new();
     let mut last_completed: Option<(u64, RenderKey)> = None;
+    let mut book_scan: Option<u64> = None;
 
     loop {
         // Always apply newly arrived commands before choosing the next job so
@@ -942,6 +1021,7 @@ fn worker_main(
                     &mut current_doc,
                     &mut pending,
                     &mut last_completed,
+                    &mut book_scan,
                 ) {
                     ControlFlow::Continue => {}
                     ControlFlow::Stop => return,
@@ -978,6 +1058,20 @@ fn worker_main(
             continue;
         }
 
+        // Low-priority metadata work only runs once render jobs are drained.
+        if let Some(gen) = book_scan.take() {
+            if gen == generation && current_doc {
+                if let Some(r) = renderer.as_ref() {
+                    let book_map = r.scan_book_map();
+                    let _ = events.send_blocking(Event::BookMapReady {
+                        generation: gen,
+                        book_map,
+                    });
+                }
+            }
+            continue;
+        }
+
         // Nothing to render: sleep until the next command.
         match commands.recv_blocking() {
             Ok(cmd) => {
@@ -990,6 +1084,7 @@ fn worker_main(
                     &mut current_doc,
                     &mut pending,
                     &mut last_completed,
+                    &mut book_scan,
                 ) {
                     return;
                 }
@@ -1014,6 +1109,7 @@ fn handle_command(
     current_doc: &mut bool,
     pending: &mut VecDeque<RenderJob>,
     last_completed: &mut Option<(u64, RenderKey)>,
+    book_scan: &mut Option<u64>,
 ) -> ControlFlow {
     match cmd {
         Command::Shutdown => ControlFlow::Stop,
@@ -1025,6 +1121,7 @@ fn handle_command(
             *current_doc = false;
             pending.clear();
             *last_completed = None;
+            *book_scan = None;
             if let Some(err) = init_error {
                 let _ = events.send_blocking(Event::Failed {
                     generation: gen,
@@ -1066,6 +1163,34 @@ fn handle_command(
             }
             ControlFlow::Continue
         }
+        Command::ScanBookMap { generation: gen } => {
+            if gen == *generation && *current_doc {
+                *book_scan = Some(gen);
+            }
+            ControlFlow::Continue
+        }
+        Command::ScanLinks {
+            generation: gen,
+            pages,
+        } => {
+            if gen == *generation && *current_doc {
+                if let Some(r) = renderer.as_ref() {
+                    for page in pages {
+                        if page >= r.page_count() {
+                            continue;
+                        }
+                        if let Ok(links) = r.page_links(page) {
+                            let _ = events.send_blocking(Event::PageLinks {
+                                generation: gen,
+                                page,
+                                links,
+                            });
+                        }
+                    }
+                }
+            }
+            ControlFlow::Continue
+        }
         Command::DecodeQr {
             generation: gen,
             page,
@@ -1074,19 +1199,34 @@ fn handle_command(
         } => {
             if gen == *generation && *current_doc {
                 if let Some(r) = renderer.as_ref() {
-                    match r.decode_qr_at(page, x_pt, y_pt) {
-                        Ok(codes) => {
-                            let tap = PdfPoint { x: x_pt, y: y_pt };
-                            let hit = crate::links::hit_qr(&codes, tap).cloned();
-                            let _ = events.send_blocking(Event::QrDecoded {
-                                generation: gen,
-                                page,
-                                codes,
-                                hit,
-                            });
-                        }
-                        Err(err) => {
-                            eprintln!("[veilpdf] QR taraması başarısız: {err}");
+                    let links = r.page_links(page).unwrap_or_default();
+                    let tap = PdfPoint { x: x_pt, y: y_pt };
+                    let link_hit = crate::links::hit_link(&links, tap).cloned();
+                    if link_hit.is_some() {
+                        let _ = events.send_blocking(Event::QrDecoded {
+                            generation: gen,
+                            page,
+                            codes: Vec::new(),
+                            hit: None,
+                            links,
+                            link_hit,
+                        });
+                    } else {
+                        match r.decode_qr_at(page, x_pt, y_pt) {
+                            Ok(codes) => {
+                                let hit = crate::links::hit_qr(&codes, tap).cloned();
+                                let _ = events.send_blocking(Event::QrDecoded {
+                                    generation: gen,
+                                    page,
+                                    codes,
+                                    hit,
+                                    links,
+                                    link_hit: None,
+                                });
+                            }
+                            Err(err) => {
+                                eprintln!("[veilpdf] QR taraması başarısız: {err}");
+                            }
                         }
                     }
                 }

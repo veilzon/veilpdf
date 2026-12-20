@@ -64,8 +64,10 @@ fn detects_book_page_map_from_printed_footer_numbers() {
         .open(&fixture("book_pages.pdf"))
         .expect("book_pages.pdf açılmalı");
     assert_eq!(meta.pages.len(), 7);
-    assert_eq!(meta.book_map, Some(BookMap::new(-3)));
-    let map = meta.book_map.unwrap();
+    // Book page detection is deferred so it never blocks opening/first paint.
+    assert_eq!(meta.book_map, None);
+    let map = r.scan_book_map().expect("book map");
+    assert_eq!(map, BookMap::new(-3));
     assert_eq!(map.book_page_for_pdf(3), 1);
     assert_eq!(map.book_page_for_pdf(6), 4);
     assert_eq!(map.pdf_index_for_book(1, meta.pages.len()), Some(3));
@@ -80,8 +82,7 @@ fn extracts_supported_uri_link_annotations_only() {
         .open(&fixture("links_qr.pdf"))
         .expect("links_qr.pdf açılmalı");
     assert_eq!(meta.pages.len(), 1);
-    assert_eq!(meta.links.len(), 1, "one link vec per page");
-    let links = &meta.links[0];
+    let links = r.page_links(0).expect("page links");
     let urls: Vec<&str> = links.iter().map(|l| l.url.as_str()).collect();
     assert_eq!(
         urls,
@@ -96,22 +97,27 @@ fn extracts_supported_uri_link_annotations_only() {
     assert_eq!(links[0].rect.x1, 200.0);
     assert_eq!(links[0].rect.y1, 150.0);
     assert_eq!(
-        hit_link(links, PdfPoint { x: 125.0, y: 125.0 }).map(|l| l.url.as_str()),
+        hit_link(&links, PdfPoint { x: 125.0, y: 125.0 }).map(|l| l.url.as_str()),
         Some("https://example.com/veilpdf-link?x=1")
     );
     assert_eq!(
-        hit_link(links, PdfPoint { x: 100.0, y: 220.0 }).map(|l| l.url.as_str()),
+        hit_link(&links, PdfPoint { x: 100.0, y: 220.0 }).map(|l| l.url.as_str()),
         Some("mailto:ogrenci@example.com")
     );
     // The rejected javascript: annotation is not clickable.
-    assert!(hit_link(links, PdfPoint { x: 300.0, y: 125.0 }).is_none());
+    assert!(hit_link(&links, PdfPoint { x: 300.0, y: 125.0 }).is_none());
+    assert!(
+        r.page_links(5).is_err(),
+        "out-of-range page must fail cleanly"
+    );
 }
 
 #[test]
 fn decodes_qr_codes_near_a_tapped_page_point() {
     let mut r = new_renderer();
-    let meta = r.open(&fixture("links_qr.pdf")).unwrap();
-    assert!(meta.links[0]
+    r.open(&fixture("links_qr.pdf")).unwrap();
+    let links = r.page_links(0).unwrap();
+    assert!(links
         .iter()
         .all(|l| l.url.contains("example.com") || l.url.starts_with("mailto:")));
     // The fixture QR has no link annotation and is centred at (372.5, 552.5).
@@ -381,7 +387,7 @@ fn heavy_image_tiles_stay_bounded_in_size() {
 }
 
 #[test]
-fn worker_decodes_qr_commands_for_current_generation_only() {
+fn worker_scans_links_on_demand_and_decodes_qr_for_current_generation_only() {
     let lib = resolve_pdfium_path().unwrap();
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
     let (evt_tx, evt_rx) = async_channel::unbounded();
@@ -396,9 +402,71 @@ fn worker_decodes_qr_commands_for_current_generation_only() {
     match evt_rx.recv_blocking().unwrap() {
         Event::Opened { generation, meta } => {
             assert_eq!(generation, 21);
-            assert_eq!(meta.links.len(), 1);
+            assert_eq!(meta.pages.len(), 1);
         }
         other => panic!("expected Opened, got {other:?}"),
+    }
+
+    // Links are scanned lazily per page instead of during open.
+    cmd_tx
+        .send_blocking(Command::ScanLinks {
+            generation: 20,
+            pages: vec![0],
+        })
+        .unwrap();
+    cmd_tx
+        .send_blocking(Command::ScanLinks {
+            generation: 21,
+            pages: vec![0],
+        })
+        .unwrap();
+    match evt_rx.recv_blocking().unwrap() {
+        Event::PageLinks {
+            generation,
+            page,
+            links,
+        } => {
+            assert_eq!(generation, 21);
+            assert_eq!(page, 0);
+            assert_eq!(links.len(), 2);
+            assert_eq!(links[0].url, "https://example.com/veilpdf-link?x=1");
+        }
+        other => panic!("expected PageLinks, got {other:?}"),
+    }
+    assert!(
+        evt_rx.try_recv().is_err(),
+        "stale ScanLinks request must not be answered"
+    );
+
+    // A tap on a link resolves through the worker even if the page links were
+    // not scanned by the UI yet, and skips the QR crop scan.
+    cmd_tx
+        .send_blocking(Command::DecodeQr {
+            generation: 21,
+            page: 0,
+            x_pt: 125.0,
+            y_pt: 125.0,
+        })
+        .unwrap();
+    match evt_rx.recv_blocking().unwrap() {
+        Event::QrDecoded {
+            generation,
+            page,
+            codes,
+            link_hit,
+            links,
+            ..
+        } => {
+            assert_eq!(generation, 21);
+            assert_eq!(page, 0);
+            assert!(codes.is_empty());
+            assert_eq!(
+                link_hit.as_ref().map(|l| l.url.as_str()),
+                Some("https://example.com/veilpdf-link?x=1")
+            );
+            assert_eq!(links.len(), 2);
+        }
+        other => panic!("expected link hit in QrDecoded, got {other:?}"),
     }
 
     cmd_tx
@@ -426,10 +494,13 @@ fn worker_decodes_qr_commands_for_current_generation_only() {
             page,
             codes,
             hit,
+            link_hit,
+            ..
         } => {
             assert_eq!(generation, 21);
             assert_eq!(page, 0);
             assert_eq!(codes.len(), 1);
+            assert!(link_hit.is_none());
             assert_eq!(
                 hit.as_ref().map(|c| c.url.as_str()),
                 Some(codes[0].url.as_str())
@@ -447,11 +518,69 @@ fn worker_decodes_qr_commands_for_current_generation_only() {
         })
         .unwrap();
     match evt_rx.recv_blocking().unwrap() {
-        Event::QrDecoded { codes, hit, .. } => {
+        Event::QrDecoded {
+            codes,
+            hit,
+            link_hit,
+            ..
+        } => {
             assert!(codes.is_empty());
             assert!(hit.is_none());
+            assert!(link_hit.is_none());
         }
         other => panic!("expected empty QrDecoded, got {other:?}"),
+    }
+
+    cmd_tx.send_blocking(Command::Shutdown).unwrap();
+    handle.join().unwrap();
+}
+
+#[test]
+fn worker_runs_book_map_scan_only_after_pending_renders() {
+    let lib = resolve_pdfium_path().unwrap();
+    let (cmd_tx, cmd_rx) = async_channel::unbounded();
+    let (evt_tx, evt_rx) = async_channel::unbounded();
+    let handle = spawn_worker(lib, cmd_rx, evt_tx);
+
+    cmd_tx
+        .send_blocking(Command::Open {
+            generation: 3,
+            path: fixture("book_pages.pdf"),
+        })
+        .unwrap();
+    match evt_rx.recv_blocking().unwrap() {
+        Event::Opened { generation, meta } => {
+            assert_eq!(generation, 3);
+            assert_eq!(meta.book_map, None, "open must not block on book scan");
+        }
+        other => panic!("expected Opened, got {other:?}"),
+    }
+
+    // The scan request arrives after a render job; the render must finish first.
+    cmd_tx
+        .send_blocking(Command::SetJobs {
+            generation: 3,
+            jobs: vec![RenderJob::Base { page: 0 }],
+        })
+        .unwrap();
+    cmd_tx
+        .send_blocking(Command::ScanBookMap { generation: 3 })
+        .unwrap();
+    let first = evt_rx.recv_blocking().unwrap();
+    let second = evt_rx.recv_blocking().unwrap();
+    assert!(
+        matches!(first, Event::Rendered { generation: 3, .. }),
+        "render job must run before book scan, got {first:?}"
+    );
+    match second {
+        Event::BookMapReady {
+            generation,
+            book_map,
+        } => {
+            assert_eq!(generation, 3);
+            assert_eq!(book_map, Some(BookMap::new(-3)));
+        }
+        other => panic!("expected BookMapReady, got {other:?}"),
     }
 
     cmd_tx.send_blocking(Command::Shutdown).unwrap();
@@ -527,6 +656,8 @@ fn worker_supersedes_pending_jobs_and_reports_failures() {
             }
             Ok(Event::Failed { message, .. }) => panic!("unexpected failure: {message}"),
             Ok(Event::QrDecoded { .. }) => panic!("unexpected QR event"),
+            Ok(Event::PageLinks { .. }) => panic!("unexpected link event"),
+            Ok(Event::BookMapReady { .. }) => panic!("unexpected book map event"),
             Err(_) => break,
         }
     }

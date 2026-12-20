@@ -353,7 +353,6 @@ mod tests {
                 .collect(),
             outline: vec![],
             title: None,
-            links: vec![],
             book_map: None,
         }
     }

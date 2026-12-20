@@ -58,7 +58,7 @@ jobs:
       - name: Engine self-test and timing report
         run: |
           ldd target/release/veilpdf | tee target/release/ldd.txt
-          ./target/release/veilpdf --self-test tests/fixtures/sample.pdf tests/fixtures/heavy.pdf tests/fixtures/book_pages.pdf | tee target/self-test.txt
+          VEILPDF_PERF=1 ./target/release/veilpdf --self-test tests/fixtures/sample.pdf tests/fixtures/heavy.pdf tests/fixtures/book_pages.pdf 2>&1 | tee target/self-test.txt
 
       - name: Headless GUI smoke test
         run: |

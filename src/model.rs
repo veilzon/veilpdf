@@ -53,15 +53,12 @@ pub struct OutlineEntry {
 }
 
 use crate::book_pages::BookMap;
-use crate::links::PageLink;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DocumentMeta {
     pub pages: Vec<PageInfo>,
     pub outline: Vec<OutlineEntry>,
     pub title: Option<String>,
-    /// URI link annotation rectangles per page (parallel to `pages`).
-    pub links: Vec<Vec<PageLink>>,
     /// Printed-page offset detected from edge numbers, when it differs from PDF
     /// page numbering.
     pub book_map: Option<BookMap>,

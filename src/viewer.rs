@@ -16,8 +16,9 @@ use crate::cache::ByteLru;
 use crate::canvas::DocumentCanvas;
 use crate::engine::{spawn_worker, Command, Event, RenderJob, RenderKey, Rendered, THUMB_WIDTH_PX};
 use crate::links::{
-    hit_link, hit_qr, locate_page_point, merge_qr_codes, open_external_url, QrCode,
+    hit_link, hit_qr, locate_page_point, merge_qr_codes, open_external_url, PageLink, QrCode,
 };
+use crate::memory::{detect_budget, MemoryBudget};
 use crate::model::{
     build_layout, capture_anchor, clamp_scroll, clamp_zoom, compute_fit_zoom, next_zoom_in,
     next_zoom_out, page_at_viewport_center, restore_scroll, scroll_for_page, zoom_percent,
@@ -28,9 +29,6 @@ use crate::recent;
 use crate::sidebar::SidebarUi;
 use crate::tiles::{page_px_size, tile_rect, visible_tiles, TileRect, TILE_MARGIN_PX, TILE_PX};
 
-pub const TILE_CACHE_BYTES: usize = 64 * 1024 * 1024;
-pub const BASE_CACHE_BYTES: usize = 40 * 1024 * 1024;
-pub const THUMB_CACHE_LIMIT: usize = 256;
 const SETTLE_MS: u64 = 140;
 const PROGRESS_SAVE_MS: u64 = 600;
 const HUD_HIDE_SECS: u32 = 3;
@@ -216,6 +214,8 @@ pub struct ActiveDoc {
     pub path: PathBuf,
     pub meta: DocumentMeta,
     pub layout: Layout,
+    /// URI link annotations scanned lazily per 0-based page.
+    pub links: HashMap<usize, Vec<PageLink>>,
 }
 
 pub struct ViewerCore {
@@ -231,21 +231,28 @@ pub struct ViewerCore {
     pub scroll_y: f32,
     pub dpr: f32,
     pub interacting: bool,
+    pub budget: MemoryBudget,
     pub base_cache: ByteLru<RenderKey, gdk::Texture>,
     pub tile_cache: ByteLru<RenderKey, gdk::Texture>,
-    pub thumbs: HashMap<usize, gdk::Texture>,
+    pub thumbs: HashMap<usize, (gdk::Texture, usize)>,
     pub thumb_order: VecDeque<usize>,
+    pub thumb_used_bytes: usize,
+    pub thumb_budget_bytes: usize,
     pub wanted_thumbs: Vec<usize>,
+    /// Pages whose link scan request is in flight on the worker.
+    pub links_in_flight: HashSet<usize>,
     /// QR targets decoded so far, per page (top-left-origin PDF points).
     pub qr_cache: HashMap<usize, Vec<QrCode>>,
     pub current_page: usize,
     pub fullscreen: bool,
     pub sidebar_open: bool,
     pub flap_before_fullscreen: bool,
+    pub sidebar_populated: bool,
 }
 
 impl ViewerCore {
     pub fn new() -> Self {
+        let budget = detect_budget();
         Self {
             doc: None,
             generation: 0,
@@ -259,17 +266,39 @@ impl ViewerCore {
             scroll_y: 0.0,
             dpr: 1.0,
             interacting: false,
-            base_cache: ByteLru::new(BASE_CACHE_BYTES),
-            tile_cache: ByteLru::new(TILE_CACHE_BYTES),
+            budget,
+            base_cache: ByteLru::new(budget.base_bytes),
+            tile_cache: ByteLru::new(budget.tile_bytes),
             thumbs: HashMap::new(),
             thumb_order: VecDeque::new(),
+            thumb_used_bytes: 0,
+            thumb_budget_bytes: budget.thumb_bytes,
             wanted_thumbs: Vec::new(),
+            links_in_flight: HashSet::new(),
             qr_cache: HashMap::new(),
             current_page: 0,
             fullscreen: false,
             sidebar_open: true,
             flap_before_fullscreen: true,
+            sidebar_populated: false,
         }
+    }
+
+    /// Pages currently intersecting the viewport, in layout order.
+    pub fn visible_page_indices(&self) -> Vec<usize> {
+        let Some(doc) = &self.doc else {
+            return Vec::new();
+        };
+        let vx0 = self.scroll_x;
+        let vy0 = self.scroll_y;
+        let vx1 = vx0 + self.view_w;
+        let vy1 = vy0 + self.view_h;
+        doc.layout
+            .pages
+            .iter()
+            .filter(|p| p.x < vx1 && p.x + p.width > vx0 && p.y < vy1 && p.y + p.height > vy0)
+            .map(|p| p.page)
+            .collect()
     }
 
     pub fn is_cached(&self, key: &RenderKey) -> bool {
@@ -453,11 +482,16 @@ impl ViewerCore {
         let Some(doc) = &mut self.doc else {
             return;
         };
+        let old_zoom = self.zoom;
         let new_zoom = if fit_mode {
             compute_fit_zoom(self.zoom_mode, &doc.meta.pages, width, height)
         } else {
             self.zoom
         };
+        if (new_zoom - old_zoom).abs() > 1e-4 {
+            let cap = self.tile_cache.cap_bytes();
+            self.tile_cache = ByteLru::new(cap);
+        }
         self.zoom = new_zoom;
         doc.layout = build_layout(&doc.meta.pages, new_zoom, width, height);
         if let Some(anchor) = old_center_anchor {
@@ -477,20 +511,32 @@ impl ViewerCore {
         self.update_current_page();
     }
 
-    pub fn insert_thumb(&mut self, page: usize, texture: gdk::Texture) {
-        if self.thumbs.insert(page, texture).is_none() {
-            self.thumb_order.push_back(page);
+    /// Inserts a thumbnail, evicting least-recently-used thumbnails until the
+    /// byte budget is met. Returns evicted page indices so the sidebar can
+    /// drop its picture references and release the textures.
+    pub fn insert_thumb(&mut self, page: usize, texture: gdk::Texture, bytes: usize) -> Vec<usize> {
+        if let Some((_, old_bytes)) = self.thumbs.remove(&page) {
+            self.thumb_used_bytes = self.thumb_used_bytes.saturating_sub(old_bytes);
+            self.thumb_order.retain(|&p| p != page);
         }
-        while self.thumb_order.len() > THUMB_CACHE_LIMIT {
+        self.thumb_order.push_back(page);
+        self.thumbs.insert(page, (texture, bytes));
+        self.thumb_used_bytes += bytes;
+        let mut evicted = Vec::new();
+        while self.thumb_used_bytes > self.thumb_budget_bytes && self.thumb_order.len() > 1 {
             let Some(old) = self.thumb_order.pop_front() else {
                 break;
             };
-            if !self.wanted_thumbs.contains(&old) {
-                self.thumbs.remove(&old);
-            } else {
+            if old == page {
                 self.thumb_order.push_back(old);
+                break;
+            }
+            if let Some((_, old_bytes)) = self.thumbs.remove(&old) {
+                self.thumb_used_bytes = self.thumb_used_bytes.saturating_sub(old_bytes);
+                evicted.push(old);
             }
         }
+        evicted
     }
 
     pub fn zoom_mode_name(&self) -> &'static str {
@@ -712,6 +758,7 @@ pub struct Viewer {
     hover_clickable: Cell<bool>,
     tap_moved: Cell<bool>,
     progress_token: Cell<u64>,
+    sidebar_pending: Cell<bool>,
 }
 
 impl Viewer {
@@ -737,6 +784,7 @@ impl Viewer {
             hover_clickable: Cell::new(false),
             tap_moved: Cell::new(false),
             progress_token: Cell::new(0),
+            sidebar_pending: Cell::new(false),
         });
 
         viewer.ui.canvas.set_viewer(Rc::downgrade(&viewer));
@@ -860,13 +908,20 @@ impl Viewer {
             core.scroll_x = 0.0;
             core.scroll_y = 0.0;
             core.current_page = 0;
-            core.base_cache = ByteLru::new(BASE_CACHE_BYTES);
-            core.tile_cache = ByteLru::new(TILE_CACHE_BYTES);
+            let budget = detect_budget();
+            core.budget = budget;
+            core.base_cache = ByteLru::new(budget.base_bytes);
+            core.tile_cache = ByteLru::new(budget.tile_bytes);
             core.thumbs.clear();
             core.thumb_order.clear();
+            core.thumb_used_bytes = 0;
+            core.thumb_budget_bytes = budget.thumb_bytes;
             core.qr_cache.clear();
+            core.links_in_flight.clear();
+            core.sidebar_populated = false;
             core.generation
         };
+        self.sidebar_pending.set(true);
         self.tap_moved.set(false);
         self.set_hover_clickable(false);
         self.last_ui_page.set(None);
@@ -877,6 +932,7 @@ impl Viewer {
         let _ = self
             .worker_tx
             .send_blocking(Command::Open { generation, path });
+        crate::perf::mark("viewer.open_sent");
         self.sync_ui();
         self.ui.canvas.queue_draw();
     }
@@ -884,7 +940,7 @@ impl Viewer {
     fn handle_event(self: &Rc<Self>, event: Event) {
         match event {
             Event::Opened { generation, meta } => {
-                let (path, meta_clone) = {
+                {
                     let mut core = self.core.borrow_mut();
                     if generation != core.generation || core.pending_path.is_none() {
                         return;
@@ -902,27 +958,28 @@ impl Viewer {
                     core.scroll_y = initial.scroll_y;
                     core.current_page = initial.current_page;
                     core.qr_cache.clear();
+                    core.links_in_flight.clear();
+                    core.sidebar_populated = false;
                     core.doc = Some(ActiveDoc {
-                        path: path.clone(),
-                        meta: meta.clone(),
+                        path,
+                        meta,
                         layout: initial.layout,
+                        links: HashMap::new(),
                     });
-                    (path, meta)
-                };
+                }
+                crate::perf::mark("viewer.opened_event");
                 self.progress_token
                     .set(self.progress_token.get().wrapping_add(1));
-                recent::add(&path);
                 self.ui.stack.set_visible_child_name("viewer");
-                self.ui.sidebar.populate(&meta_clone, &Rc::downgrade(self));
-                self.apply_sidebar(self.core.borrow().sidebar_open);
                 self.last_ui_page.set(None);
+                self.redraw_page.set(None);
                 self.sync_ui();
                 self.sync_scrollbar();
+                // Plan the first page render before any sidebar work.
                 self.plan_jobs();
+                crate::perf::mark("viewer.first_jobs_sent");
                 self.inhibit_idle();
                 self.ui.canvas.queue_draw();
-                self.refresh_thumb_requests();
-                self.sync_ui();
             }
             Event::Failed {
                 generation,
@@ -936,7 +993,9 @@ impl Viewer {
                     core.loading = false;
                     core.pending_path = None;
                     core.doc = None;
+                    core.sidebar_populated = false;
                 }
+                self.sidebar_pending.set(false);
                 self.ui.sidebar.clear();
                 self.sync_ui();
                 self.toast(&message);
@@ -948,27 +1007,35 @@ impl Viewer {
                 let key = image.key.clone();
                 match key {
                     RenderKey::Thumb { page } => {
-                        let (texture, _) = texture_from_rendered(image);
-                        {
+                        let (texture, bytes) = texture_from_rendered(image);
+                        let evicted = {
                             let mut core = self.core.borrow_mut();
                             if generation != core.generation {
                                 return;
                             }
-                            core.insert_thumb(page, texture.clone());
+                            core.insert_thumb(page, texture.clone(), bytes)
+                        };
+                        for old in evicted {
+                            self.ui.sidebar.clear_thumbnail(old);
                         }
                         self.ui.sidebar.set_thumbnail(page, &texture);
                         self.redraw_page.set(None);
                     }
                     RenderKey::Base { .. } => {
                         let (texture, bytes) = texture_from_rendered(image);
-                        {
+                        let first_base = {
                             let mut core = self.core.borrow_mut();
                             if generation != core.generation {
                                 return;
                             }
                             core.base_cache.insert(key, texture, bytes);
-                        }
+                            self.sidebar_pending.replace(false)
+                        };
+                        crate::perf::mark("viewer.base_received");
                         self.ui.canvas.queue_draw();
+                        if first_base {
+                            self.schedule_sidebar_populate(generation);
+                        }
                     }
                     RenderKey::Tile { .. } => {
                         let (texture, bytes) = texture_from_rendered(image);
@@ -983,20 +1050,64 @@ impl Viewer {
                     }
                 }
             }
+            Event::PageLinks {
+                generation,
+                page,
+                links,
+            } => {
+                {
+                    let mut core = self.core.borrow_mut();
+                    if generation != core.generation {
+                        return;
+                    }
+                    core.links_in_flight.remove(&page);
+                    if let Some(doc) = core.doc.as_mut() {
+                        doc.links.insert(page, links);
+                    }
+                }
+                self.refresh_hover_cursor();
+            }
+            Event::BookMapReady {
+                generation,
+                book_map,
+            } => {
+                let meta = {
+                    let mut core = self.core.borrow_mut();
+                    if generation != core.generation {
+                        return;
+                    }
+                    let Some(doc) = core.doc.as_mut() else {
+                        return;
+                    };
+                    doc.meta.book_map = book_map;
+                    doc.meta.clone()
+                };
+                self.ui.sidebar.update_page_labels(&meta);
+                self.redraw_page.set(None);
+                self.sync_ui();
+            }
             Event::QrDecoded {
                 generation,
                 page,
                 codes,
                 hit,
+                links,
+                link_hit,
             } => {
                 let hit_url = {
                     let mut core = self.core.borrow_mut();
                     if generation != core.generation || core.doc.is_none() {
                         return;
                     }
+                    core.links_in_flight.remove(&page);
                     let cache = core.qr_cache.entry(page).or_default();
                     merge_qr_codes(cache, codes);
-                    hit.map(|code| code.url)
+                    if let Some(doc) = core.doc.as_mut() {
+                        doc.links.insert(page, links);
+                    }
+                    link_hit
+                        .map(|link| link.url)
+                        .or_else(|| hit.map(|code| code.url))
                 };
                 if let Some(url) = hit_url {
                     self.activate_url(&url);
@@ -1004,6 +1115,91 @@ impl Viewer {
                 self.refresh_hover_cursor();
             }
         }
+    }
+
+    /// Defers sidebar construction until after the first page preview is on
+    /// screen, so widget creation never delays first paint.
+    fn schedule_sidebar_populate(self: &Rc<Self>, generation: u64) {
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            let Some(viewer) = weak.upgrade() else {
+                return;
+            };
+            viewer.populate_sidebar_now(generation);
+        });
+    }
+
+    fn populate_sidebar_now(self: &Rc<Self>, generation: u64) {
+        let (meta, path, current_page, sidebar_open, fullscreen) = {
+            let core = self.core.borrow();
+            if generation != core.generation {
+                return;
+            }
+            let Some(doc) = &core.doc else {
+                return;
+            };
+            (
+                doc.meta.clone(),
+                doc.path.clone(),
+                core.current_page,
+                core.sidebar_open,
+                core.fullscreen,
+            )
+        };
+        crate::perf::mark("viewer.sidebar_populate.start");
+        self.ui.sidebar.populate(&meta, &Rc::downgrade(self));
+        crate::perf::mark("viewer.sidebar_populate.done");
+        {
+            let mut core = self.core.borrow_mut();
+            if generation != core.generation {
+                return;
+            }
+            core.sidebar_populated = true;
+            core.sidebar_open = sidebar_open;
+        }
+        self.redraw_page.set(None);
+        self.last_ui_page.set(None);
+        self.apply_sidebar(!fullscreen && sidebar_open);
+        self.ui.sidebar.set_current_page(current_page);
+        self.last_ui_page.set(Some(current_page));
+        recent::add(&path);
+        self.refresh_thumb_requests();
+        self.request_visible_links();
+        let _ = self
+            .worker_tx
+            .send_blocking(Command::ScanBookMap { generation });
+    }
+
+    /// Requests URI link annotations for the pages currently on screen, once
+    /// per page. Called after the first paint and whenever scrolling settles.
+    pub fn request_visible_links(self: &Rc<Self>) {
+        let (generation, pages) = {
+            let core = self.core.borrow();
+            let Some(doc) = &core.doc else {
+                return;
+            };
+            let pages: Vec<usize> = core
+                .visible_page_indices()
+                .into_iter()
+                .filter(|page| {
+                    !doc.links.contains_key(page) && !core.links_in_flight.contains(page)
+                })
+                .take(4)
+                .collect();
+            if pages.is_empty() {
+                return;
+            }
+            (core.generation, pages)
+        };
+        {
+            let mut core = self.core.borrow_mut();
+            for &page in &pages {
+                core.links_in_flight.insert(page);
+            }
+        }
+        let _ = self
+            .worker_tx
+            .send_blocking(Command::ScanLinks { generation, pages });
     }
 
     // ----- Planning ----------------------------------------------------------
@@ -1124,6 +1320,11 @@ impl Viewer {
     }
 
     fn after_zoom_change(self: &Rc<Self>) {
+        {
+            let mut core = self.core.borrow_mut();
+            let cap = core.tile_cache.cap_bytes();
+            core.tile_cache = ByteLru::new(cap);
+        }
         self.sync_scrollbar();
         self.sync_indicators();
         self.plan_jobs();
@@ -1249,6 +1450,7 @@ impl Viewer {
         };
         if was {
             self.plan_jobs();
+            self.request_visible_links();
             self.refresh_hover_cursor();
             self.schedule_progress_save();
         }
@@ -1371,6 +1573,11 @@ impl Viewer {
         }));
         self.tap_moved.set(true);
         self.set_hover_clickable(false);
+        {
+            let mut core = self.core.borrow_mut();
+            let cap = core.tile_cache.cap_bytes();
+            core.tile_cache = ByteLru::new(cap);
+        }
         self.begin_interaction();
         self.plan_jobs();
     }
@@ -1492,9 +1699,8 @@ impl Viewer {
             y,
         )?;
         if let Some(link) = doc
-            .meta
             .links
-            .get(page)
+            .get(&page)
             .and_then(|links| hit_link(links, point))
         {
             return Some(link.url.clone());
@@ -1519,9 +1725,8 @@ impl Viewer {
             return false;
         };
         if doc
-            .meta
             .links
-            .get(page)
+            .get(&page)
             .is_some_and(|links| hit_link(links, point).is_some())
         {
             return true;
@@ -1738,7 +1943,7 @@ impl Viewer {
             return;
         }
         core.sidebar_open = !core.sidebar_open;
-        let open = core.sidebar_open;
+        let open = core.sidebar_open && core.sidebar_populated;
         drop(core);
         self.apply_sidebar(open);
     }
@@ -1938,7 +2143,10 @@ impl Viewer {
         self.ui.hud_zoom_in_btn.set_sensitive(has_doc);
         self.ui.hud_zoom_out_btn.set_sensitive(has_doc);
         self.apply_sidebar(
-            has_doc && !self.core.borrow().fullscreen && self.core.borrow().sidebar_open,
+            has_doc
+                && self.core.borrow().sidebar_populated
+                && !self.core.borrow().fullscreen
+                && self.core.borrow().sidebar_open,
         );
 
         if has_doc {
@@ -2087,29 +2295,9 @@ impl Viewer {
 
             let page_rect = graphene::Rect::new(sx, sy, pw, ph);
             let base_key = RenderKey::Base { page: p.page };
-            let has_base = core.base_cache.peek(&base_key).is_some();
-            if !has_base {
-                snapshot.append_color(&paper, &page_rect);
-                // Subtle "loading" skeleton line so an empty page never looks broken.
-                let line = graphene::Rect::new(
-                    sx + pw * 0.12,
-                    sy + ph * 0.12,
-                    pw * 0.5,
-                    (ph * 0.015).max(2.0),
-                );
-                let line_color = if dark {
-                    placeholder_dark.clone()
-                } else {
-                    placeholder.clone()
-                };
-                snapshot.append_color(&line_color, &line);
-            }
 
-            if let Some(base) = core.base_cache.peek(&base_key) {
-                snapshot.append_texture(base, &page_rect);
-            }
-
-            // Crisp tiles at the current zoom, on top of the base preview.
+            // Collect the sharp tiles covering the visible slice of this page.
+            let mut tiles: Vec<(RenderKey, TileRect)> = Vec::new();
             if let Some(info) = doc.meta.pages.get(p.page) {
                 let page_px = page_px_size(info, scale);
                 let ix0 = (vx0 - p.x).max(0.0) * dpr;
@@ -2118,22 +2306,55 @@ impl Viewer {
                 let iy1 = (vy1 - p.y).min(p.height) * dpr;
                 if ix1 > ix0 && iy1 > iy0 {
                     for (col, row) in visible_tiles(page_px, TILE_PX, (ix0, iy0, ix1, iy1), 0.0) {
-                        let key = RenderKey::Tile {
-                            page: p.page,
-                            col,
-                            row,
-                            scale_q,
-                        };
-                        let Some(tex) = core.tile_cache.peek(&key) else {
-                            continue;
-                        };
-                        let Some(rect) = tile_rect(page_px, TILE_PX, col, row) else {
-                            continue;
-                        };
-                        let (dx, dy, dw, dh) = snapped_tile_bounds(sx, sy, rect, dpr);
-                        snapshot.append_texture(tex, &graphene::Rect::new(dx, dy, dw, dh));
+                        if let Some(rect) = tile_rect(page_px, TILE_PX, col, row) {
+                            tiles.push((
+                                RenderKey::Tile {
+                                    page: p.page,
+                                    col,
+                                    row,
+                                    scale_q,
+                                },
+                                rect,
+                            ));
+                        }
                     }
                 }
+            }
+            let all_tiled = !tiles.is_empty()
+                && tiles
+                    .iter()
+                    .all(|(key, _)| core.tile_cache.peek(key).is_some());
+
+            // Skip the base preview when sharp tiles already cover the page:
+            // with Cairo every texture draw downloads a temporary surface.
+            if !all_tiled {
+                if let Some(base) = core.base_cache.peek(&base_key) {
+                    snapshot.append_texture(base, &page_rect);
+                } else {
+                    snapshot.append_color(&paper, &page_rect);
+                    // Subtle "loading" skeleton line so an empty page never looks broken.
+                    let line = graphene::Rect::new(
+                        sx + pw * 0.12,
+                        sy + ph * 0.12,
+                        pw * 0.5,
+                        (ph * 0.015).max(2.0),
+                    );
+                    let line_color = if dark {
+                        placeholder_dark.clone()
+                    } else {
+                        placeholder.clone()
+                    };
+                    snapshot.append_color(&line_color, &line);
+                }
+            }
+
+            // Crisp tiles at the current zoom, on top of the base preview.
+            for (key, rect) in tiles {
+                let Some(tex) = core.tile_cache.peek(&key) else {
+                    continue;
+                };
+                let (dx, dy, dw, dh) = snapped_tile_bounds(sx, sy, rect, dpr);
+                snapshot.append_texture(tex, &graphene::Rect::new(dx, dy, dw, dh));
             }
         }
     }
@@ -2202,7 +2423,6 @@ mod tests {
                 .collect(),
             outline: vec![],
             title: None,
-            links: vec![],
             book_map: None,
         }
     }

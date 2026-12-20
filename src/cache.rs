@@ -126,11 +126,10 @@ impl<K: Eq + Hash + Clone, V> ByteLru<K, V> {
                     }
                 }
                 None => {
-                    // Everything is pinned: reject the new entry.
-                    if !self.pinned.contains(&key) {
-                        self.entries.remove(&key);
-                        self.used_bytes -= bytes;
-                    }
+                    // Everything is pinned: reject the new entry (even when the
+                    // new key itself is pinned) so the budget is never exceeded.
+                    self.entries.remove(&key);
+                    self.used_bytes -= bytes;
                     return false;
                 }
             }
@@ -205,6 +204,18 @@ mod tests {
         assert!(cache.contains_key(&1));
         assert!(!cache.contains_key(&2));
         assert!(!cache.contains_key(&3));
+        assert_eq!(cache.used_bytes(), 60);
+    }
+
+    #[test]
+    fn rejects_pinned_entry_that_cannot_fit() {
+        let mut cache: ByteLru<u32, &str> = ByteLru::new(100);
+        cache.pin(1, true);
+        cache.insert(1, "visible", 60);
+        cache.pin(2, true);
+        assert!(!cache.insert(2, "pinned-over", 50));
+        assert!(cache.contains_key(&1));
+        assert!(!cache.contains_key(&2));
         assert_eq!(cache.used_bytes(), 60);
     }
 

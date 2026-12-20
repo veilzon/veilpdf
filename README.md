@@ -17,7 +17,9 @@ Okular'daki sürekli aşağı kaydırma düzenini ve alışkanlıklarını temel
 - **Kitap sayfasıyla git:** Ders kitaplarının PDF'sinde basılı sayfa numarası PDF sayfa numarasından farklıdır (kapak/içindekiler sayfaları yüzünden). VeilPDF açılışta sayfaların üst/alt kenarındaki basılı numaraları PDFium metin katmanından otomatik algılar ve belge genelindeki kaymayı (ör. kitap 14 = PDF 15) hesaplar. Sayfa kutusuna artık kitap sayfası yazılır; durum çubuğunda `Kitap 14 · PDF 15 / 193` birlikte görünür, küçük resim etiketleri de kitap sayfasını gösterir. Numarasız ön sayfalarda kutu boş (`–`) kalır; metin katmanı olmayan taranmış belgelerde PDF numaralandırması kullanılmaya devam eder.
 - **Dokunmatik öncelikli:** Tek parmakla sürükleyip **ataletle** kaydırma (dokunmatiği fare gibi bildiren eski ETAP sürücülerinde de çalışır), ETAP 23 X11 dahil iki parmak pinch zoom, büyük dokunma hedefleri, fare tekerleği ve klavye desteği.
 - **Yüksek kalite, donmayan zoom:** Sayfalar **döşemeli (tile) vektör render** ile çizilir. 400%–800% zoom'da tüm sayfa dev bir bitmap'e dönüştürülmez; yalnızca ekranda görünen 512×512 px'lik döşemeler PDFium tarafından vektör olarak yeniden çizilir. Metinler her zoom seviyesinde keskindir; büyük gömülü görsellerde bellek sınırlı kalır.
-- **Anında his:** Her sayfa için 900 px genişliğinde ön izleme arkada hazırlanır; kaydırma sırasında bu katman anında hareket eder, net döşemeler hareket durunca merkeze yakınlık sırasına göre gelir. Arayüz iş parçacığı hiçbir zaman PDF render beklemez.
+- **Anında his:** Her sayfa için 700 px genişliğinde ön izleme arkada hazırlanır; kaydırma sırasında bu katman anında hareket eder, net döşemeler hareket durunca merkeze yakınlık sırasına göre gelir. Arayüz iş parçacığı hiçbir zaman PDF render beklemez.
+- **Hızlı açılış:** Sayfa boyutları PDFium'un `FPDF_GetPageSizeByIndexF` API’siyle sayfa içeriği ayrıştırılmadan okunur; bağlantı açıklamaları yalnızca görünen sayfalar için ilk boyamadan sonra taranır. İlk render işleri belge kurulur kurulmaz gönderilir; kenar çubuğu, kitap sayfası eşlemesi, karşılama ekranı varsayılan okuyucu sorgusu ve otomatik güncelleme denetimi ilk boyamayı beklemeden yarışmaz, sonrasına planlanır. Pardus/ETAP X11’de varsayılan olarak Cairo yazılım render’ı kullanılır (`GSK_RENDERER` ile değiştirilebilir); GL probe gecikmesi ve Mesa bellek şişmesi önlenir.
+- **Az RAM:** Ham doku önbellekleri tek bir uyarlanabilir bütçeyle sınırlıdır: normalde 16 + 32 + 8 = 56 MiB (base + döşeme + küçük resim), `MemAvailable` 768 MiB’nin altındaysa 8 + 16 + 4 = 28 MiB. Küçük resimler byte bütçesiyle LRU’lanır, önbellekten çıkan resimlerin kenar çubuğu referansları temizlenir; zoom değişince eski ölçekli döşemeler atılır ve tamamen döşemelerle kaplı alanda temel ön izleme yeniden çizilmez.
 - **Metin seçimi yok:** Sayfalar özel bir tuvalde piksel olarak çizilir; seçim, kopyalama, imleç veya metin katmanı yoktur. Sürükleme her zaman kaydırır (sabit dokunma/tıklama bağlantı veya QR açar).
 - **Tıklanabilir bağlantılar ve QR kodları:** Sayfa içindeki `http`, `https` ve `mailto` bağlantıları ile QR kodları tek dokunuş/tıklamayla varsayılan tarayıcıda açılır (`xdg-open`, yoksa `gio open`). Bağlantı açıklaması taşımayan QR görselleri (ör. kapaktaki QR) dokunulan noktanın çevresinden PDFium ile taranıp `rqrr` ile çözülür; ek sistem bağımlılığı yoktur. Sürükleme yine kaydırır; imleç bağlantı/QR üzerinde el işaretine döner.
 - **Tam ekran sunum:** Üst çubuk, kenar çubuğu ve durum çubuğu gizlenir; üstte ortaya çıkan yüzer kontrol çubuğu (‹ sayfa ›, −, yüzde, +, çık) 3 saniye sonra kendiliğinden gizlenir, ekrana dokununca geri gelir. Ekran uykusu GTK inhibit ile engellenir. `F5`/`F11`/`Esc`.
@@ -33,11 +35,11 @@ Okular'daki sürekli aşağı kaydırma düzenini ve alışkanlıklarını temel
 
 ## Kurulum (Pardus 23 / ETAP 23)
 
-1. [Releases](https://github.com/veilzon/veilpdf/releases) sayfasından (veya Actions çalışmasının `veilpdf-deb` artifact'ından) `veilpdf_0.1.6_amd64.deb` dosyasını indirin.
+1. [Releases](https://github.com/veilzon/veilpdf/releases) sayfasından (veya Actions çalışmasının `veilpdf-deb` artifact'ından) `veilpdf_0.1.7_amd64.deb` dosyasını indirin.
 2. Kurun:
 
    ```bash
-   sudo apt install ./veilpdf_0.1.6_amd64.deb
+   sudo apt install ./veilpdf_0.1.7_amd64.deb
    ```
 
    veya dosya yöneticisinde çift tıklayıp Pardus Paket Kurucu ile açın.
@@ -66,8 +68,9 @@ Sayfa numarası kutusuna gidilecek sayfa yazılıp **Enter**'a basılır. Belged
 ## Tasarım ve performans notları
 
 - **İş parçacıkları:** Tüm PDFium çağrıları tek bir arka plan işçisinde çalışır. Ana iş parçacığı yalnızca arayüz, sanal tuval kompozisyonu, önbellekler ve jestleri işler. Sonuçlar ham BGRA tamponlar olarak döner ve `GdkMemoryTexture`'ya sarılır. Belge nesli (`generation`) sayacı, eski belgeye ait geç sonuçların yeni belgeye karışmasını engeller.
-- **İki katmanlı gösterim:** Her sayfa için 900 px genişliğinde temel ön izleme (`Base`) + görünür alan için 512×512 px döşemeler (`Tile`). Döşemeler `FPDF_RenderPageBitmapWithMatrix` ile yalnızca ilgili bölge için çizilir; tam sayfa yüksek çözünürlüklü bitmap hiç ayrılmaz. Böylece 800% zoom'da bile bellek zoom'la patlamaz.
-- **Önbellek bütçeleri:** Temel ön izlemeler 40 MiB, döşemeler 64 MiB LRU bütçesiyle sınırlıdır; ekranda görünenler pinlenir. PDFium'un görsel önbelleği `FPDF_RENDER_LIMITEDIMAGECACHE` ile sınırlanır.
+- **İki katmanlı gösterim:** Her sayfa için 700 px genişliğinde temel ön izleme (`Base`) + görünür alan için 512×512 px döşemeler (`Tile`). Döşemeler `FPDF_RenderPageBitmapWithMatrix` ile yalnızca ilgili bölge için çizilir; tam sayfa yüksek çözünürlüklü bitmap hiç ayrılmaz. Böylece 800% zoom'da bile bellek zoom'la patlamaz.
+- **Önbellek bütçeleri:** Ham doku bütçesi `src/memory.rs` içinde seçilir: normalde temel ön izleme 16 MiB, döşeme 32 MiB, küçük resim 8 MiB; `MemAvailable` 768 MiB altındaysa sırasıyla 8/16/4 MiB. Ekranda görünenler pinlenir; pinli öğeler bütçeyi aşamaz. Küçük resimler byte bütçesiyle LRU’lanır ve önbellekten çıkanların `GtkPicture` referansları temizlenir. PDFium’un görsel önbelleği `FPDF_RENDER_LIMITEDIMAGECACHE` ile sınırlanır.
+- **Açılış sırası ve tembel işler:** `Renderer::open` yalnızca belgeyi açar, sayfa boyutlarını sayfa ağacından okur, başlık ve içindekileri çıkarır; tüm sayfaları `FPDF_LoadPage` ile yüklemez. Bağlantı açıklamaları `ScanLinks` ile görünen sayfalar için ilk boyamadan sonra taranır (taranmamış sayfaya dokunulursa işçi linki/QR’ı anında çözer). Kitap sayfası eşlemesi (`ScanBookMap`) düşük öncelikli kuyrukta, bekleyen render işleri bitince çalışır ve hazır olunca sayfa kutusu ile küçük resim etiketleri güncellenir. Kenar çubuğu ilk temel önizleme geldikten sonra idle’da doldurulur.
 - **İş önceliği:** Görünür sayfaların temel ön izlemeleri → komşu sayfa temel ön izlemeleri → ekran merkezine yakın döşemeler → küçük resimler. Jest sürerken (sürükleme, pinch, tekerlek yumuşatma) yeni döşeme istenmez; yalnızca temel ön izlemeler istenir. Yeni görünüm geldiğinde bekleyen iş kuyruğu anında değiştirilir.
 - **Dokunmatik:** Özel tuval `GestureDrag` + atalet, `GestureZoom` (pinch), `GestureClick` ve `EventControllerScroll` kullanır. `GestureClick`, `GestureDrag` ile gruplanır; yalnızca sabit dokunma/tıklama bağlantı/QR açar, sürükleme kaydırır. ETAP 23'teki GTK 4.8 X11 dokunmatik hatası için `EventControllerLegacy` ham `GDK_TOUCH_*` olaylarından iki parmak pinch yedeği üretir; touchpad ve düzeltilmiş GTK sürümlerinde `GestureZoom` kullanılmaya devam eder. Pinch'te parmakların orta noktası çapa alınır; zoom sırasında içerik parmakların altında sabit kalır. İki parmak hareketi tek parmak sürüklemeyi iptal eder.
 - **Okuma konumu kalıcılığı:** Konum 600 ms debounce ile ve pencere kapanırken diske yazılır; dosya değiştirmeden atomik olarak güncellenir. Kayıt yoksa belge eski davranışla sayfa 1 / Genişliğe Sığdır açılır.
@@ -93,10 +96,12 @@ cargo build --release --locked
 ./target/release/veilpdf --self-test tests/fixtures/sample.pdf tests/fixtures/heavy.pdf tests/fixtures/book_pages.pdf
 xvfb-run -a -s "-screen 0 1366x900x24" env GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
   ./target/release/veilpdf --gui-smoke tests/fixtures/sample.pdf
-./scripts/build-deb.sh             # target/deb/veilpdf_0.1.6_amd64.deb (dpkg-dev gerekir)
+./scripts/build-deb.sh             # target/deb/veilpdf_0.1.7_amd64.deb (dpkg-dev gerekir)
+VEILPDF_PERF=1 ./target/release/veilpdf --self-test tests/fixtures/heavy.pdf   # aşama zaman damgaları (stderr)
 ```
 
 - `--self-test`: başsız render motoru testi; açılış süresini, sayfa/döşeme sürelerini, en büyük döşeme boyutunu ve algılanan kitap sayfası eşlemesini raporlar. `heavy.pdf` 3200×2200 gömülü görsel ve yoğun metin içerir; `book_pages.pdf` 3 numarasız ön sayfa + basılı 1–4 sayfalarıyla kayma algılamayı sınar.
+- `VEILPDF_PERF=1`: süreç başlangıcı, startup, pencere, PDFium açılış aşamaları, ilk temel önizleme, kenar çubuğu ve kitap sayfası taraması için monotonik zaman damgalarını `[perf] ... ms` biçiminde stderr’e yazar; kapalıyken sıfır ek yük getirir.
 - `--gui-smoke`: pencereyi açar, belgeyi yükler ve ~2,2 saniye sonra çıkar.
 - `scripts/ci-screenshot.sh`: Xvfb + Openbox altında başlık çubuğunun istemci tarafında (CSD) çizildiğini `_MOTIF_WM_HINTS` / `_NET_FRAME_EXTENTS` ile, kullanıcı ikon senkronunu da `cmp` ile doğrular ve `target/screenshots/viewer.png` + `welcome.png` ekran görüntülerini üretir; CI bunları `veilpdf-screenshots` artifact'ı olarak yükler.
 - Otomatik güncelleme `ureq` (rustls) ile GitHub `/releases/latest` yönlendirmesini HEAD isteğiyle denetler; indirme sonrası `.deb` arşiv başlığını doğrular ve kurulumu `pkexec /usr/bin/env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y --no-install-recommends <paket>` ile yapar.

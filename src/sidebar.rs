@@ -32,6 +32,7 @@ fn thumbnail_label(page0: usize, book_map: Option<BookMap>) -> String {
 struct ThumbRow {
     row: gtk::ListBoxRow,
     picture: gtk::Picture,
+    label: gtk::Label,
     content: gtk::Box,
 }
 
@@ -234,6 +235,7 @@ impl SidebarUi {
             rows.push(ThumbRow {
                 row,
                 picture,
+                label,
                 content: vbox,
             });
         }
@@ -282,6 +284,20 @@ impl SidebarUi {
     pub fn set_thumbnail(&self, page: usize, texture: &gtk::gdk::Texture) {
         if let Some(row) = self.rows.borrow().get(page) {
             row.picture.set_paintable(Some(texture));
+        }
+    }
+
+    /// Drops the texture held by a row so evicted thumbnails are really freed.
+    pub fn clear_thumbnail(&self, page: usize) {
+        if let Some(row) = self.rows.borrow().get(page) {
+            row.picture.set_paintable(None::<&gtk::gdk::Texture>);
+        }
+    }
+
+    /// Updates the page number labels after a deferred book-map scan arrives.
+    pub fn update_page_labels(&self, meta: &DocumentMeta) {
+        for (index, row) in self.rows.borrow().iter().enumerate() {
+            row.label.set_text(&thumbnail_label(index, meta.book_map));
         }
     }
 

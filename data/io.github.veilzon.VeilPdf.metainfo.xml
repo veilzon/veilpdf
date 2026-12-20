@@ -58,6 +58,12 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.1.7" date="2026-12-20">
+      <description>
+        <p>Performance and memory pass: opening a PDF now reads page sizes without parsing every page, scans link annotations only for visible pages, and defers sidebar population and book-page detection until after the first preview. On X11 VeilPDF defaults to Cairo software rendering (override with GSK_RENDERER), default-reader and update checks run after first paint, and caches use adaptive byte budgets (56 MiB normal, 28 MiB when less than 768 MiB is available) with byte-budgeted thumbnails whose textures are released from the sidebar on eviction. In local measurements a 193-page textbook's PDFium open dropped from ~930 ms to ~20–65 ms and X11/Cairo process RSS dropped from ~276 MiB to ~170 MiB.</p>
+        <p xml:lang="tr">Performans ve bellek iyileştirmesi: PDF açılışı artık her sayfayı ayrıştırmadan sayfa boyutlarını okur, bağlantı açıklamalarını yalnızca görünen sayfalar için tarar; kenar çubuğu ve kitap sayfası algılama ilk önizlemeden sonraya planlanır. X11'de VeilPDF varsayılan olarak Cairo yazılım render'ı kullanır (GSK_RENDERER ile değiştirilebilir), varsayılan okuyucu ve güncelleme denetimleri ilk boyamadan sonra çalışır; önbellekler uyarlanabilir byte bütçeleri kullanır (normalde 56 MiB, 768 MiB'den az bellek varsa 28 MiB) ve byte bütçeli küçük resimler önbellekten çıkınca kenar çubuğundaki doku referansları bırakılır. Yerel ölçümlerde 193 sayfalık bir ders kitabının PDFium açılışı ~930 ms'den ~20–65 ms'ye, X11/Cairo süreç RSS'i ~276 MiB'den ~170 MiB'ye indi.</p>
+      </description>
+    </release>
     <release version="0.1.6" date="2026-12-19">
       <description>
         <p>Go by printed book page: VeilPDF samples page edges with PDFium's text layer at open, detects the constant offset between printed page numbers and PDF pages, and lets the page box accept and display book page numbers while the status bar shows both (e.g. Kitap 14 · PDF 15 / 193). Thumbnail labels follow the book numbering; scanned PDFs without a text layer keep plain PDF numbering.</p>

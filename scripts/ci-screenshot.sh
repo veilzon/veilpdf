@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Run under xvfb-run with a window manager (openbox) to verify that VeilPDF
-# draws its own client-side headerbar/titlebar and to capture CI screenshots.
+# Run under xvfb-run with a window manager (openbox) to verify that VeilPDF's
+# window closes through the window manager and to capture CI screenshots.
+# A separate WM titlebar (with the native close button) is expected on X11.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -77,28 +78,6 @@ run_app() {
   echo "=== $name (window $win) ===" | tee -a "$LOG"
   xprop -id "$win" WM_CLASS WM_NAME _NET_WM_NAME _MOTIF_WM_HINTS _NET_FRAME_EXTENTS | tee -a "$LOG"
 
-  local hints
-  hints="$(xprop -id "$win" _MOTIF_WM_HINTS 2>/dev/null | tr -d ' ' || true)"
-  # GTK CSD windows ask the WM for no decorations: flags=0x3, functions=0x1,
-  # decorations=0x0 (the third MotifWmHints field).
-  case "$hints" in
-    *"=0x3,0x1,0x0,"*) ;;
-    *)
-      echo "FAIL: window does not request client-side decorations: $hints" | tee -a "$LOG" >&2
-      exit 1
-      ;;
-  esac
-
-  local extents top_extent
-  extents="$(xprop -id "$win" _NET_FRAME_EXTENTS 2>/dev/null || true)"
-  echo "$extents" | tee -a "$LOG"
-  top_extent="$(echo "$extents" | sed -E 's/.*= *([0-9, ]+).*/\1/' | tr ',' '\n' | tr -d ' ' | sed -n '3p')"
-  top_extent="${top_extent:-0}"
-  if [ "$top_extent" -ge 5 ]; then
-    echo "FAIL: window manager added a separate titlebar frame (top extent ${top_extent}px): $extents" | tee -a "$LOG" >&2
-    exit 1
-  fi
-
   import -display "$DISPLAY" -window root "$OUT_DIR/${name}.png"
   identify "$OUT_DIR/${name}.png" | tee -a "$LOG"
   local bytes
@@ -118,7 +97,28 @@ run_app() {
     echo "user icon sync verified: $synced_icon" | tee -a "$LOG"
   fi
 
-  kill "$APP_PID" 2>/dev/null || true
+  # Closing through the window manager must really exit VeilPDF (this is the
+  # same WM_DELETE_WINDOW path used by the native X11 titlebar close button).
+  if ! xdotool windowactivate --sync "$win" 2>/dev/null; then
+    xdotool windowfocus "$win" 2>/dev/null || true
+  fi
+  xdotool key --clearmodifiers alt+F4
+  local closed=0
+  for _ in $(seq 1 40); do
+    if ! kill -0 "$APP_PID" 2>/dev/null; then
+      closed=1
+      break
+    fi
+    sleep 0.25
+  done
+  if [ "$closed" -ne 1 ]; then
+    echo "FAIL: window did not close via WM close request (Alt+F4) for $name" | tee -a "$LOG" >&2
+    kill "$APP_PID" 2>/dev/null || true
+    wait "$APP_PID" 2>/dev/null || true
+    APP_PID=""
+    exit 1
+  fi
+  echo "window closed via WM close request: $name" | tee -a "$LOG"
   wait "$APP_PID" 2>/dev/null || true
   APP_PID=""
   sleep 0.5

@@ -58,6 +58,12 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.1.9" date="2026-12-21">
+      <description>
+        <p>Window and titlebar fix for Pardus/ETAP X11: the integrated titlebar layout could still be accompanied by a separate window-manager frame and leave the window impossible to close. VeilPDF now uses the pre-0.1.4 AdwApplicationWindow layout again, keeping the window manager's own titlebar (with its working close button) and placing VeilPDF's toolbar inside the window content. Two-finger pinch zoom and all performance/memory work from 0.1.7–0.1.8 are unchanged; CI now verifies the window closes through the window manager.</p>
+        <p xml:lang="tr">Pardus/ETAP X11 için pencere ve başlık çubuğu düzeltmesi: tümleşik başlık çubuğu düzeni bazı sistemlerde yine ayrı bir pencere yöneticisi çerçevesiyle birlikte görünüp pencereyi kapatılamaz bırakabiliyordu. VeilPDF artık 0.1.4 öncesi AdwApplicationWindow düzenine dönüyor; pencere yöneticisinin kendi başlık çubuğu (çalışan kapatma düğmesiyle) korunur ve VeilPDF araç çubuğu pencere içeriğinde durur. İki parmak pinch zoom ile 0.1.7–0.1.8'deki tüm performans/bellek çalışmaları aynen korunur; CI artık pencerenin pencere yöneticisi üzerinden kapandığını doğrular.</p>
+      </description>
+    </release>
     <release version="0.1.8" date="2026-12-20">
       <description>
         <p>Scalable sidebar and render pipeline: Pages and Outline are now virtualized with GtkListView, so only visible rows create widgets and thumbnails bind from the byte-budgeted cache. Book-page detection runs incrementally between render jobs after the first page (still early-stopping when five pages agree), updating page numbers sooner without blocking scrolling. Consecutive tiles of the same page are rendered under a single PDFium page load in batches of up to four while each tile is still delivered immediately. The self-test now exercises batched tile rendering; in local measurements the heavy.pdf tile pass dropped from ~100 ms to ~47 ms.</p>

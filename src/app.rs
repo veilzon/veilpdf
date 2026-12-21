@@ -31,7 +31,7 @@ struct DefaultUi {
 struct AppState {
     smoke: bool,
     viewer: RefCell<Option<Rc<Viewer>>>,
-    window: RefCell<Option<gtk::ApplicationWindow>>,
+    window: RefCell<Option<adw::ApplicationWindow>>,
     toast_overlay: RefCell<Option<adw::ToastOverlay>>,
     default_ui: RefCell<Option<DefaultUi>>,
     update_checking: Cell<bool>,
@@ -107,18 +107,8 @@ fn install_css() {
     let provider = gtk::CssProvider::new();
     provider.load_from_data(
         r#"
-        /* Window + real GtkWindow titlebar */
+        /* Window + in-content toolbar (the X11 window manager draws its own titlebar) */
         window.veilpdf-window { background-color: @window_bg_color; color: @window_fg_color; }
-        headerbar.veilpdf-header {
-            background-color: @headerbar_bg_color;
-            background-image: none;
-            color: @headerbar_fg_color;
-            box-shadow: none;
-            border-bottom: 1px solid alpha(currentColor, 0.08);
-            min-height: 50px;
-            padding: 4px 10px;
-        }
-        headerbar.veilpdf-header windowcontrols { margin: 0 2px; }
 
         /* Header controls */
         .veilpdf-title { font-weight: 700; font-size: 1.02rem; opacity: 0.92; }
@@ -493,11 +483,10 @@ fn present_window(app: &adw::Application, state: &Rc<AppState>, start_in_viewer:
         .unwrap_or_else(|| PathBuf::from("/usr/lib/veilpdf/libpdfium.so"));
 
     // ----- Window & header bar ------------------------------------------------
-    // Use GtkApplicationWindow with the AdwHeaderBar installed as the real
-    // GtkWindow titlebar. AdwApplicationWindow 1.2 hides an internal titlebar
-    // and keeps the header inside content, which can make X11 window managers
-    // draw a separate server-side titlebar on Pardus/Cinnamon.
-    let window = gtk::ApplicationWindow::builder()
+    // Keep the pre-0.1.4 AdwApplicationWindow layout: Pardus/Cinnamon X11 keeps
+    // the window manager's own titlebar (with its working close button) and
+    // this HeaderBar stays inside the window content as the toolbar.
+    let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("VeilPDF")
         .default_width(1280)
@@ -508,12 +497,11 @@ fn present_window(app: &adw::Application, state: &Rc<AppState>, start_in_viewer:
     window.set_size_request(720, 480);
 
     let header = adw::HeaderBar::new();
-    header.add_css_class("veilpdf-header");
+    header.add_css_class("flat");
     // Window controls only on the trailing edge; no stray close button at the start.
     header.set_decoration_layout(Some(":minimize,maximize,close"));
     header.set_show_start_title_buttons(false);
     header.set_show_end_title_buttons(true);
-    window.set_titlebar(Some(&header));
 
     let sidebar_btn = icon_button("view-list-symbolic", "Kenar çubuğunu göster/gizle");
     {
@@ -943,10 +931,12 @@ fn present_window(app: &adw::Application, state: &Rc<AppState>, start_in_viewer:
     toast_overlay.set_hexpand(true);
     *state.toast_overlay.borrow_mut() = Some(toast_overlay.clone());
 
-    // Window content is everything below the real GtkWindow titlebar.
+    // Keep the toolbar and content inside the AdwApplicationWindow body so the
+    // WM titlebar above it provides the native close button on Pardus/ETAP.
     let root_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    root_box.append(&header);
     root_box.append(&toast_overlay);
-    window.set_child(Some(&root_box));
+    window.set_content(Some(&root_box));
 
     let ui = UiHandles {
         window: window.clone(),
